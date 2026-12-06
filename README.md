@@ -33,3 +33,7 @@ Importing `three-kit/extras` loads the manifold-3d wasm with a top-level `await`
 ## Source
 
 `extras.mjs` is exported unchanged (sha256 `aa20f595c99fc03da697c254ffb75f2088f1bf66666b9151347169b833d5ec88`) from the kit it was written in; fixes go there and are re-exported here.
+
+## License
+
+MIT. Use, adapt and redistribute freely; keep the copyright notice (credit) in copies.

@@ -3,14 +3,15 @@
   "version": "0.1.0",
   "description": "Watertight booleans, post-boolean 3D bevel/fillet, closed curve sweeps, shell solidify, box UV projection, and symmetry helpers, for three.js",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "exports": {
     "./extras": "./extras.mjs",
     "./package.json": "./package.json"
   },
   "files": [
     "extras.mjs",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=20"
