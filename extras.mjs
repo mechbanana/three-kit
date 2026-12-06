@@ -1,0 +1,1490 @@
+// Kit extras runtime: ManifoldEvaluator. A closed-solid boolean on manifold-3d for the objects of the REAL three-bvh-csg package (Brush, Operation, OperationGroup and the
+// operation constants are that package's own; nothing of them is re-implemented here). It has the same call shape as the package's Evaluator (evaluate(a, b, operation),
+// evaluateHierarchy(root, target), the same attributes, useGroups, consolidateGroups and removeUnusedMaterials fields) and returns a watertight, indexed mesh.
+// The gap it fills: three-bvh-csg splits triangles itself and does not promise a watertight (closed, manifold) result on coplanar or touching input; manifold-3d does.
+import * as THREE from 'three';
+import Module from 'manifold-3d';
+
+const wasm = await Module();
+wasm.setup();
+const {Manifold, Mesh: ManifoldMesh} = wasm;
+
+// the values of three-bvh-csg's own constants (a test compares them with the package's exports)
+const ADDITION = 0, SUBTRACTION = 1, REVERSE_SUBTRACTION = 2, INTERSECTION = 3, DIFFERENCE = 4;
+
+// fallback Brush-compatible mesh when an input was not constructed from the real Brush/Operation class
+class SolidMesh extends THREE.Mesh {
+  constructor(geometry, material) { super(geometry, material); this.isBrush = true; }
+  prepareGeometry() {}
+  markUpdated() {}
+  isDirty() { return false; }
+  disposeCacheData() {}
+}
+const makeBrush = (protoSource, geometry, material) => {
+  const Ctor = protoSource?.isOperation ? Object.getPrototypeOf(protoSource.constructor)
+    : protoSource?.isBrush && typeof protoSource.prepareGeometry === 'function' ? protoSource.constructor : SolidMesh;
+  return new Ctor(geometry, material);
+};
+
+const ATTR = {position: 3, uv: 2, uv1: 2, normal: 3, tangent: 4, color: 3};
+const resolveWidths = (names, ...geos) => names.map(k => (k === 'position' || k === 'normal') ? 3 : (geos.find(g => g?.attributes?.[k])?.attributes?.[k]?.itemSize ?? ATTR[k] ?? 3));
+
+function updateAncestors(obj) {
+  let r = obj;
+  while (r.parent) r = r.parent;
+  r.updateMatrixWorld(true);
+}
+
+// One brush as a manifold-3d solid in the frame given by `toFrame` (a Matrix4), always emitting a uniform attribute layout matching `names`/`widths`.
+function toManifold(brush, toFrame, names, widths, label, useGroups = true) {
+  const g = brush.geometry, pos = g?.attributes?.position;
+  if (!pos) throw new Error(`ManifoldEvaluator: ${label} has no position attribute`);
+  let fallbackNormal = null;
+  if (names.includes('normal') && !g.attributes.normal) {
+    const cg = g.clone();
+    cg.computeVertexNormals();
+    fallbackNormal = cg.attributes.normal;
+  }
+  const n = pos.count, m = toFrame, nm = new THREE.Matrix3().getNormalMatrix(m), det = m.determinant();
+  const numProp = widths.reduce((a, b) => a + b, 0), vp = new Float32Array(n * numProp), v = new THREE.Vector3();
+  for (let i = 0; i < n; i++) {
+    let o = i * numProp;
+    for (let k = 0; k < names.length; k++) {
+      const nmKey = names[k], w = widths[k], a = nmKey === 'normal' ? (g.attributes.normal || fallbackNormal) : g.attributes[nmKey];
+      if (nmKey === 'position') { v.fromBufferAttribute(pos, i).applyMatrix4(m); vp[o++] = v.x; vp[o++] = v.y; vp[o++] = v.z; }
+      else if (nmKey === 'normal') { if (a) { v.fromBufferAttribute(a, i).applyMatrix3(nm).normalize(); vp[o++] = v.x; vp[o++] = v.y; vp[o++] = v.z; } else { vp[o++] = 0; vp[o++] = 1; vp[o++] = 0; } }
+      else if (nmKey === 'tangent') {
+        if (a) {
+          v.set(a.getX(i), a.getY(i), a.getZ(i)).transformDirection(m);
+          if (w >= 1) vp[o++] = v.x;
+          if (w >= 2) vp[o++] = v.y;
+          if (w >= 3) vp[o++] = v.z;
+          if (w >= 4) vp[o++] = (a.itemSize >= 4 ? a.getW(i) : 1) * (det < 0 ? -1 : 1);
+          for (let c = 4; c < w; c++) vp[o++] = 0;
+        } else {
+          const def = [1, 0, 0, 1];
+          for (let c = 0; c < w; c++) vp[o++] = def[c] ?? 0;
+        }
+      }
+      else if (a) for (let c = 0; c < w; c++) vp[o++] = c < a.itemSize ? a.getComponent(i, c) : (nmKey === 'color' && c === 3 ? 1 : 0);
+      else for (let c = 0; c < w; c++) vp[o++] = (nmKey === 'color' && c === 3 ? 1 : 0);
+    }
+  }
+  // Weld by position so box/extrude corners merge while duplicated corner UVs and normals stay in vp.
+  let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) for (let c = 0; c < 3; c++) { lo[c] = Math.min(lo[c], vp[i * numProp + c]); hi[c] = Math.max(hi[c], vp[i * numProp + c]); }
+  const q = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-9) * 1e-7, first = new Map(), rep = new Uint32Array(n), from = [], to = [];
+  for (let i = 0; i < n; i++) {
+    const key = `${Math.round(vp[i * numProp] / q)},${Math.round(vp[i * numProp + 1] / q)},${Math.round(vp[i * numProp + 2] / q)}`, f = first.get(key);
+    if (f === undefined) { first.set(key, i); rep[i] = i; } else { rep[i] = f; from.push(i); to.push(f); }
+  }
+  const index = g.index, ntri = (index ? index.count : n) / 3, groups = useGroups && g.groups?.length ? g.groups.map(x => ({...x})) : [{start: 0, count: ntri * 3, materialIndex: 0}];
+  const tris = [], runIndex = [], runGroup = [];
+  for (let gi = 0; gi < groups.length; gi++) {
+    const s = groups[gi].start / 3, c = Math.min(groups[gi].count, ntri * 3 - groups[gi].start) / 3;
+    const before = tris.length;
+    for (let t = s; t < s + c; t++) {
+      const a = index ? index.getX(t * 3) : t * 3, b = index ? index.getX(t * 3 + 1) : t * 3 + 1, cc = index ? index.getX(t * 3 + 2) : t * 3 + 2;
+      if (rep[a] === rep[b] || rep[b] === rep[cc] || rep[a] === rep[cc]) continue;
+      if (det < 0) tris.push(a, cc, b); else tris.push(a, b, cc);
+    }
+    if (tris.length > before) { runIndex.push(before); runGroup.push(gi); }
+  }
+  const id0 = Manifold.reserveIDs(groups.length);
+  const mesh = new ManifoldMesh({numProp, vertProperties: vp, triVerts: Uint32Array.from(tris), mergeFromVert: Uint32Array.from(from), mergeToVert: Uint32Array.from(to), runIndex: Uint32Array.from(runIndex), runOriginalID: Uint32Array.from(runGroup.map(gi => id0 + gi))});
+  let man;
+  try { man = Manifold.ofMesh(mesh); } catch (e) { throw new Error(`ManifoldEvaluator: ${label} is not a closed manifold solid (${e.message || e}); a solid cut needs closed geometry such as a Box, Cylinder, Sphere or Extrude (or LoopSubdivision with {split: false}), not a plane or an open surface`); }
+  if (man.status() !== 'NoError') throw new Error(`ManifoldEvaluator: ${label} is not a closed manifold solid (${man.status()}); a solid cut needs closed geometry such as a Box, Cylinder, Sphere or Extrude (or LoopSubdivision with {split: false}), not a plane or an open surface`);
+  return {man, names, widths, numProp, id0, groups};
+}
+
+const operationName = op => ['ADDITION', 'SUBTRACTION', 'REVERSE_SUBTRACTION', 'INTERSECTION', 'DIFFERENCE', 'HOLLOW_SUBTRACTION', 'HOLLOW_INTERSECTION'][op] ?? String(op);
+
+function signedVolumeOf(posAttr, indexArr) {
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), cross = new THREE.Vector3();
+  const nTri = (indexArr ? indexArr.length : posAttr.count) / 3;
+  let vol = 0;
+  for (let t = 0; t < nTri; t++) {
+    const i0 = indexArr ? indexArr[t * 3] : t * 3;
+    const i1 = indexArr ? indexArr[t * 3 + 1] : t * 3 + 1;
+    const i2 = indexArr ? indexArr[t * 3 + 2] : t * 3 + 2;
+    a.fromBufferAttribute(posAttr, i0);
+    b.fromBufferAttribute(posAttr, i1);
+    c.fromBufferAttribute(posAttr, i2);
+    cross.crossVectors(b, c);
+    vol += a.dot(cross) / 6;
+  }
+  return vol;
+}
+
+function flipTriangleWinding(indexArr) {
+  for (let i = 0; i < indexArr.length; i += 3) {
+    const tmp = indexArr[i + 1];
+    indexArr[i + 1] = indexArr[i + 2];
+    indexArr[i + 2] = tmp;
+  }
+  return indexArr;
+}
+
+function validateCreaseAngle(creaseAngle, caller = 'creaseAngle') {
+  if (!Number.isFinite(creaseAngle) || creaseAngle < 0 || creaseAngle > Math.PI) {
+    throw new Error(`${caller}: creaseAngle must be in radians in [0, Math.PI] (got ${creaseAngle}; for degrees use deg * Math.PI / 180)`);
+  }
+}
+
+function applyCreasedNormals(geometry, creaseAngle) {
+  validateCreaseAngle(creaseAngle, 'applyCreasedNormals');
+  if (!(creaseAngle > 0)) {
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+  const pos = geometry.attributes.position;
+  if (!pos || pos.count === 0) return geometry;
+  const idx = geometry.index?.array;
+  const nTri = (idx ? idx.length : pos.count) / 3;
+  const cosThr = Math.cos(creaseAngle);
+  geometry.computeBoundingBox();
+  const sz = geometry.boundingBox.getSize(new THREE.Vector3());
+  const S = Math.max(sz.x, sz.y, sz.z, 1e-9);
+  const Q = 1e-6 * S;
+  const qKey = new Array(pos.count);
+  const byPos = new Map();
+  for (let i = 0; i < pos.count; i++) {
+    const k = `${Math.round(pos.getX(i) / Q)},${Math.round(pos.getY(i) / Q)},${Math.round(pos.getZ(i) / Q)}`;
+    qKey[i] = k;
+  }
+  const triN = new Float32Array(nTri * 3);
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), fn = new THREE.Vector3();
+  for (let t = 0; t < nTri; t++) {
+    const i0 = idx ? idx[t * 3] : t * 3;
+    const i1 = idx ? idx[t * 3 + 1] : t * 3 + 1;
+    const i2 = idx ? idx[t * 3 + 2] : t * 3 + 2;
+    a.fromBufferAttribute(pos, i0); b.fromBufferAttribute(pos, i1); c.fromBufferAttribute(pos, i2);
+    fn.crossVectors(e1.subVectors(b, a), e2.subVectors(c, a));
+    const len = fn.length();
+    if (len > 0) fn.divideScalar(len);
+    triN[t * 3] = fn.x; triN[t * 3 + 1] = fn.y; triN[t * 3 + 2] = fn.z;
+    for (const vi of [i0, i1, i2]) {
+      const k = qKey[vi];
+      let arr = byPos.get(k);
+      if (!arr) { arr = []; byPos.set(k, arr); }
+      arr.push(t);
+    }
+  }
+  const attrNames = Object.keys(geometry.attributes).filter(k => k !== 'normal');
+  const outBuf = Object.fromEntries(attrNames.map(k => [k, []]));
+  const outNorm = [], outIdx = [], cornerMap = new Map();
+  const copyAttrs = (vi) => {
+    for (const k of attrNames) {
+      const attr = geometry.attributes[k], w = attr.itemSize, dst = outBuf[k];
+      for (let d = 0; d < w; d++) dst.push(attr.getComponent(vi, d));
+    }
+  };
+  for (let t = 0; t < nTri; t++) {
+    const nx = triN[t * 3], ny = triN[t * 3 + 1], nz = triN[t * 3 + 2];
+    for (let c0 = 0; c0 < 3; c0++) {
+      const vi = idx ? idx[t * 3 + c0] : t * 3 + c0;
+      const list = byPos.get(qKey[vi]);
+      let sx = 0, sy = 0, sz0 = 0;
+      for (let m = 0; m < list.length; m++) {
+        const t2 = list[m];
+        const x2 = triN[t2 * 3], y2 = triN[t2 * 3 + 1], z2 = triN[t2 * 3 + 2];
+        if (nx * x2 + ny * y2 + nz * z2 >= cosThr) { sx += x2; sy += y2; sz0 += z2; }
+      }
+      const sl = Math.hypot(sx, sy, sz0) || 1;
+      const fx = sx / sl, fy = sy / sl, fz = sz0 / sl;
+      const ck = `${vi}|${Math.round(fx * 1e5)},${Math.round(fy * 1e5)},${Math.round(fz * 1e5)}`;
+      let id = cornerMap.get(ck);
+      if (id === undefined) {
+        id = outNorm.length / 3;
+        cornerMap.set(ck, id);
+        copyAttrs(vi);
+        outNorm.push(fx, fy, fz);
+      }
+      outIdx.push(id);
+    }
+  }
+  const out = new THREE.BufferGeometry();
+  for (const k of attrNames) {
+    const attr = geometry.attributes[k], Ctor = attr.array.constructor;
+    out.setAttribute(k, new THREE.BufferAttribute(new Ctor(outBuf[k]), attr.itemSize, attr.normalized));
+  }
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(outNorm, 3));
+  const vertCount = outNorm.length / 3;
+  out.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
+  for (const g of geometry.groups || []) out.addGroup(g.start, g.count, g.materialIndex);
+  return out;
+}
+
+function countSliversManifold(man, S) {
+  const gm = man.getMesh(), v = gm.vertProperties, t = gm.triVerts, np = gm.numProp;
+  const minA2 = 2e-12 * S * S;
+  let sl = 0;
+  for (let i = 0; i < t.length; i += 3) {
+    const a = t[i] * np, b = t[i + 1] * np, c = t[i + 2] * np;
+    const e0x = v[b] - v[a], e0y = v[b + 1] - v[a + 1], e0z = v[b + 2] - v[a + 2];
+    const e1x = v[c] - v[a], e1y = v[c + 1] - v[a + 1], e1z = v[c + 2] - v[a + 2];
+    const e2x = v[c] - v[b], e2y = v[c + 1] - v[b + 1], e2z = v[c + 2] - v[b + 2];
+    const a2 = Math.hypot(e0y * e1z - e0z * e1y, e0z * e1x - e0x * e1z, e0x * e1y - e0y * e1x);
+    const ml2 = Math.max(
+      e0x * e0x + e0y * e0y + e0z * e0z,
+      e1x * e1x + e1y * e1y + e1z * e1z,
+      e2x * e2x + e2y * e2y + e2z * e2z,
+    );
+    if (a2 < minA2 || (a2 > 0 && ml2 / a2 > 80)) sl++;
+  }
+  return sl;
+}
+
+// If a boolean left position-coincident pinched seams (detected under checks.mjs's 3e-7 weld tolerance), re-import once through welded Manifold.ofMesh to split cleanly.
+function repairPinchedManifold(man) {
+  const mesh = man.getMesh();
+  if (!mesh.triVerts.length) return null;
+  const np0 = mesh.numProp, vp0 = mesh.vertProperties, tv0 = mesh.triVerts, nv0 = vp0.length / np0;
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < nv0; i++) for (let c = 0; c < 3; c++) { const v = vp0[i * np0 + c]; if (v < lo[c]) lo[c] = v; if (v > hi[c]) hi[c] = v; }
+  const q = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-9) * 3e-7;
+  const fst = new Map(), rep = new Uint32Array(nv0), from = [], to = [];
+  for (let i = 0; i < nv0; i++) {
+    const k = `${Math.round(vp0[i * np0] / q)},${Math.round(vp0[i * np0 + 1] / q)},${Math.round(vp0[i * np0 + 2] / q)}`, f = fst.get(k);
+    if (f === undefined) { fst.set(k, i); rep[i] = i; } else { rep[i] = f; from.push(i); to.push(f); }
+  }
+  const edgeCount = new Map();
+  for (let t = 0; t < tv0.length; t += 3) {
+    const a = rep[tv0[t]], b = rep[tv0[t + 1]], c = rep[tv0[t + 2]];
+    if (a === b || b === c || a === c) continue;
+    const e1 = `${a}>${b}`, e2 = `${b}>${c}`, e3 = `${c}>${a}`;
+    edgeCount.set(e1, (edgeCount.get(e1) || 0) + 1);
+    edgeCount.set(e2, (edgeCount.get(e2) || 0) + 1);
+    edgeCount.set(e3, (edgeCount.get(e3) || 0) + 1);
+  }
+  let bad = false;
+  for (const [k, cnt] of edgeCount) {
+    const [a, b] = k.split('>');
+    if (cnt !== 1 || edgeCount.get(`${b}>${a}`) !== 1) { bad = true; break; }
+  }
+  if (!bad) return null;
+  const rtris = [], ridx = [], rids = [];
+  for (let r = 0; r < mesh.runOriginalID.length; r++) {
+    const before = rtris.length;
+    for (let i = mesh.runIndex[r]; i < mesh.runIndex[r + 1]; i += 3) {
+      const a = tv0[i], b = tv0[i + 1], c = tv0[i + 2];
+      if (rep[a] === rep[b] || rep[b] === rep[c] || rep[a] === rep[c]) continue;
+      rtris.push(a, b, c);
+    }
+    if (rtris.length > before) { ridx.push(before); rids.push(mesh.runOriginalID[r]); }
+  }
+  if (!rtris.length) return null;
+  let cleaned = null;
+  try {
+    cleaned = Manifold.ofMesh(new ManifoldMesh({
+      numProp: np0, vertProperties: vp0, triVerts: Uint32Array.from(rtris),
+      mergeFromVert: Uint32Array.from(from), mergeToVert: Uint32Array.from(to),
+      runIndex: Uint32Array.from(ridx), runOriginalID: Uint32Array.from(rids),
+    }));
+    if (cleaned.status() === 'NoError' && cleaned.numTri() > 0) return cleaned;
+  } catch { /* keep original manifold if welded re-import fails */ }
+  if (cleaned) cleaned.delete();
+  return null;
+}
+
+// Zero-displacement coplanar diagonal edge flip to eliminate high-aspect-ratio grazing slivers without shifting vertices or breaking groups/seams.
+function flipSliversInGeometry(geometry, cosMin = 0.9995, maxPasses = 6) {
+  const pos = geometry?.attributes?.position, idxAttr = geometry?.index;
+  if (!pos || !idxAttr || idxAttr.count < 6) return 0;
+  const idx = Array.from(idxAttr.array), nTri = idx.length / 3;
+  const triGrp = new Int32Array(nTri).fill(0);
+  const groups = geometry.groups?.length ? geometry.groups : [{start: 0, count: idx.length, materialIndex: 0}];
+  for (let g = 0; g < groups.length; g++) {
+    const s = Math.floor(groups[g].start / 3), e = Math.min(nTri, Math.floor((groups[g].start + groups[g].count) / 3));
+    for (let t = s; t < e; t++) triGrp[t] = g;
+  }
+  geometry.computeBoundingBox();
+  const sz = geometry.boundingBox.getSize(new THREE.Vector3());
+  const S = Math.max(sz.x, sz.y, sz.z, 1e-9), Q = 3e-7 * S, posTol = 1e-6 * S, minArea = 1e-18 * S * S;
+  const first = new Map(), rep = new Uint32Array(pos.count);
+  for (let i = 0; i < pos.count; i++) {
+    const k = `${Math.round(pos.getX(i) / Q)},${Math.round(pos.getY(i) / Q)},${Math.round(pos.getZ(i) / Q)}`;
+    let r = first.get(k);
+    if (r === undefined) { r = i; first.set(k, r); }
+    rep[i] = r;
+  }
+  const uv = geometry.attributes.uv, nrm = geometry.attributes.normal, tang = geometry.attributes.tangent;
+  const attrsMatch = (i1, i2) => {
+    if (i1 === i2) return true;
+    if (Math.abs(pos.getX(i1) - pos.getX(i2)) > posTol || Math.abs(pos.getY(i1) - pos.getY(i2)) > posTol || Math.abs(pos.getZ(i1) - pos.getZ(i2)) > posTol) return false;
+    if (uv && (Math.abs(uv.getX(i1) - uv.getX(i2)) > 1e-4 || Math.abs(uv.getY(i1) - uv.getY(i2)) > 1e-4)) return false;
+    if (nrm && (Math.abs(nrm.getX(i1) - nrm.getX(i2)) > 1e-3 || Math.abs(nrm.getY(i1) - nrm.getY(i2)) > 1e-3 || Math.abs(nrm.getZ(i1) - nrm.getZ(i2)) > 1e-3)) return false;
+    if (tang) {
+      for (let d = 0; d < tang.itemSize; d++) {
+        if (Math.abs(tang.getComponent(i1, d) - tang.getComponent(i2, d)) > 1e-3) return false;
+      }
+    }
+    return true;
+  };
+  const arScore = (a, b, c) => {
+    const ax = pos.getX(a), ay = pos.getY(a), az = pos.getZ(a);
+    const bx = pos.getX(b), by = pos.getY(b), bz = pos.getZ(b);
+    const cx = pos.getX(c), cy = pos.getY(c), cz = pos.getZ(c);
+    const e0x = bx - ax, e0y = by - ay, e0z = bz - az;
+    const e1x = cx - ax, e1y = cy - ay, e1z = cz - az;
+    const e2x = cx - bx, e2y = cy - by, e2z = cz - bz;
+    const crx = e0y * e1z - e0z * e1y, cry = e0z * e1x - e0x * e1z, crz = e0x * e1y - e0y * e1x;
+    const a2 = Math.hypot(crx, cry, crz);
+    const ml2 = Math.max(e0x * e0x + e0y * e0y + e0z * e0z, e1x * e1x + e1y * e1y + e1z * e1z, e2x * e2x + e2y * e2y + e2z * e2z);
+    return {a2, ar: a2 > minArea ? ml2 / a2 : Infinity, nx: a2 > minArea ? crx / a2 : 0, ny: a2 > minArea ? cry / a2 : 0, nz: a2 > minArea ? crz / a2 : 0};
+  };
+  let totalFlips = 0;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const he = new Map();
+    for (let t = 0; t < nTri; t++) {
+      const a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+      const ra = rep[a], rb = rep[b], rc = rep[c];
+      he.set(`${ra}:${rb}`, [t, a, b, c]);
+      he.set(`${rb}:${rc}`, [t, b, c, a]);
+      he.set(`${rc}:${ra}`, [t, c, a, b]);
+    }
+    const touched = new Uint8Array(nTri), created = new Set();
+    let flips = 0;
+    for (let t = 0; t < nTri; t++) {
+      if (touched[t]) continue;
+      const vs = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
+      const s1 = arScore(vs[0], vs[1], vs[2]);
+      if (s1.ar <= 40) continue;
+      let best = null;
+      for (let e = 0; e < 3; e++) {
+        const u = vs[e], v = vs[(e + 1) % 3], w = vs[(e + 2) % 3];
+        const ru = rep[u], rv = rep[v], rw = rep[w];
+        const opp = he.get(`${rv}:${ru}`);
+        if (!opp) continue;
+        const [t2, v2, u2, d] = opp, rd = rep[d];
+        if (touched[t2] || t2 === t || rd === rw || triGrp[t2] !== triGrp[t]) continue;
+        if (!attrsMatch(u, u2) || !attrsMatch(v, v2)) continue;
+        const dk = rw < rd ? `${rw}:${rd}` : `${rd}:${rw}`;
+        if (he.has(`${rw}:${rd}`) || he.has(`${rd}:${rw}`) || created.has(dk)) continue;
+        const s2 = arScore(v2, u2, d);
+        if (s1.a2 > minArea && s2.a2 > minArea) {
+          if (s1.nx * s2.nx + s1.ny * s2.ny + s1.nz * s2.nz < cosMin) continue;
+        } else if (s1.a2 <= minArea && s2.a2 <= minArea) {
+          continue;
+        }
+        const refN = s1.a2 >= s2.a2 ? s1 : s2;
+        const nA = arScore(u, d, w), nB = arScore(d, v, w);
+        if (nA.a2 <= minArea || nB.a2 <= minArea) continue;
+        if (nA.nx * refN.nx + nA.ny * refN.ny + nA.nz * refN.nz < cosMin || nB.nx * refN.nx + nB.ny * refN.ny + nB.nz * refN.nz < cosMin) continue;
+        const oldMax = Math.max(s1.ar, s2.ar), newMax = Math.max(nA.ar, nB.ar);
+        if (newMax < oldMax * 0.95 && (!best || newMax < best.newMax)) best = {t2, u, v, w, d, dk, newMax};
+      }
+      if (best) {
+        idx[t * 3] = best.u; idx[t * 3 + 1] = best.d; idx[t * 3 + 2] = best.w;
+        idx[best.t2 * 3] = best.d; idx[best.t2 * 3 + 1] = best.v; idx[best.t2 * 3 + 2] = best.w;
+        touched[t] = 1; touched[best.t2] = 1; created.add(best.dk);
+        flips++;
+      }
+    }
+    totalFlips += flips;
+    if (!flips) break;
+  }
+  if (totalFlips > 0) {
+    geometry.setIndex(pos.count > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
+  }
+  return totalFlips;
+}
+
+export class ManifoldEvaluator {
+  constructor() {
+    this.attributes = ['position', 'uv', 'normal'];
+    this.useGroups = true;
+    this.consolidateGroups = true;
+    this.removeUnusedMaterials = true;
+    this.simplifyTolerance = 5e-5;
+    this.debug = {enabled: false, init() {}, complete() {}, reset() {}};
+    this._useCDTClipping = false;   // accepted and ignored: manifold-3d has no triangle splitter to choose
+  }
+  get useCDTClipping() { return this._useCDTClipping; }
+  set useCDTClipping(v) { this._useCDTClipping = Boolean(v); }
+  getGroupRanges(geometry) {
+    return !this.useGroups || !geometry?.groups?.length ? [{start: 0, count: Infinity, materialIndex: 0}] : geometry.groups.map(g => ({...g}));
+  }
+  reset() {}
+
+  evaluate(a, b, operations, targetBrushes = makeBrush(a)) {
+    const wasArray = Array.isArray(targetBrushes), ops = Array.isArray(operations) ? operations : [operations], targets = wasArray ? targetBrushes : [targetBrushes];
+    if (targets.length !== ops.length) throw new Error('ManifoldEvaluator: operations and target array passed as different sizes.');
+    updateAncestors(a); updateAncestors(b);
+    const identity = new THREE.Matrix4(), toA = new THREE.Matrix4().multiplyMatrices(a.matrixWorld.clone().invert(), b.matrixWorld);
+    const names = this.attributes.length ? [...this.attributes] : ['position'], widths = resolveWidths(names, a.geometry, b.geometry);
+    const live = new Set();
+    try {
+      const solid = (brush, frame, label) => this._brushState(brush, frame, names, widths, label, live);
+      const A = solid(a, identity, 'brush a'), B = solid(b, toA, 'brush b');
+      targets.forEach((target, i) => {
+        const out = this._combineSolids(A, B, ops[i], () => [solid(a, identity, 'brush a'), solid(b, toA, 'brush b')], live);
+        this._emitMesh(target, a.matrixWorld, out, names, widths, live);
+      });
+    } finally {
+      for (const m of live) m.delete();
+    }
+    return wasArray ? targets : targets[0];
+  }
+
+  evaluateHierarchy(root, target = null) {
+    updateAncestors(root);
+    const flatChildren = (obj, out = []) => {
+      for (const ch of obj.children || []) {
+        if (ch.isOperationGroup) flatChildren(ch, out);
+        else if (ch.isOperation || ch.isBrush) out.push(ch);
+      }
+      return out;
+    };
+    const firstBrush = root.isBrush ? root : flatChildren(root).find(c => c.isBrush);
+    if (!target) target = makeBrush(firstBrush || root);
+    const allGeos = [];
+    const collectGeos = o => {
+      if (o.isBrush && o.geometry) allGeos.push(o.geometry);
+      for (const ch of o.children || []) collectGeos(ch);
+    };
+    collectGeos(root);
+    const names = this.attributes.length ? [...this.attributes] : ['position'], widths = resolveWidths(names, ...allGeos);
+    const rootInv = root.matrixWorld.clone().invert(), live = new Set();
+    const drop = s => { live.delete(s.man); s.man.delete(); };
+    try {
+      const evalNode = (node, limit = Infinity) => {
+        let acc = null;
+        if (node.isBrush && node.geometry) {
+          const toRoot = new THREE.Matrix4().multiplyMatrices(rootInv, node.matrixWorld);
+          acc = this._brushState(node, toRoot, names, widths, node.name || 'brush', live);
+        }
+        const children = flatChildren(node);
+        for (let i = 0; i < Math.min(limit, children.length); i++) {
+          const ch = children[i], sub = evalNode(ch);
+          if (!sub) continue;
+          const op = ch.operation ?? ADDITION;
+          if (!acc) { acc = sub; continue; }
+          const next = this._combineSolids(acc, sub, op, () => [evalNode(node, i), evalNode(ch)], live);
+          drop(acc); drop(sub);
+          acc = next;
+        }
+        return acc;
+      };
+      const res = evalNode(root);
+      if (!res) throw new Error('ManifoldEvaluator.evaluateHierarchy: hierarchy has no Operation geometry');
+      return this._emitMesh(target, root.matrixWorld, res, names, widths, live);
+    } finally {
+      for (const m of live) m.delete();
+    }
+  }
+
+  _evaluateChain(base, others, op) {
+    updateAncestors(base);
+    for (const o of others) updateAncestors(o);
+    const all = [base, ...others];
+    const names = this.attributes.length ? [...this.attributes] : ['position'];
+    const widths = resolveWidths(names, ...all.map(m => m.geometry));
+    const baseInv = base.matrixWorld.clone().invert();
+    const identity = new THREE.Matrix4();
+    const live = new Set();
+    const drop = s => { live.delete(s.man); s.man.delete(); };
+    try {
+      let acc = this._brushState(base, identity, names, widths, base.name || 'base', live);
+      for (let i = 0; i < others.length; i++) {
+        const other = others[i];
+        const frame = new THREE.Matrix4().multiplyMatrices(baseInv, other.matrixWorld);
+        const sub = this._brushState(other, frame, names, widths, other.name || `operand_${i}`, live);
+        const next = this._combineSolids(acc, sub, op, () => [
+          this._brushState(base, identity, names, widths, base.name || 'base', live),
+          this._brushState(other, frame, names, widths, other.name || `operand_${i}`, live),
+        ], live);
+        drop(acc); drop(sub);
+        acc = next;
+      }
+      const out = this._emitMesh(makeBrush(base), base.matrixWorld, acc, names, widths, live);
+      if (!Array.isArray(base.material) && Array.isArray(out.material) && out.material.length === 1) {
+        out.material = out.material[0];
+        out.geometry.clearGroups();
+      }
+      if (base.name) out.name = base.name;
+      return out;
+    } finally {
+      for (const m of live) m.delete();
+    }
+  }
+
+  union(first, ...rest) {
+    const list = [first, ...rest].flat().filter(Boolean);
+    if (!list.length) throw new Error('ManifoldEvaluator.union: requires at least one mesh or brush.');
+    return this._evaluateChain(list[0], list.slice(1), ADDITION);
+  }
+
+  subtract(base, ...cutters) {
+    if (!base) throw new Error('ManifoldEvaluator.subtract: requires a base mesh or brush.');
+    const list = cutters.flat().filter(Boolean);
+    return this._evaluateChain(base, list, SUBTRACTION);
+  }
+
+  intersect(first, ...rest) {
+    const list = [first, ...rest].flat().filter(Boolean);
+    if (!list.length) throw new Error('ManifoldEvaluator.intersect: requires at least one mesh or brush.');
+    return this._evaluateChain(list[0], list.slice(1), INTERSECTION);
+  }
+
+  fitAgainst(part, targets, options = {}) {
+    if (!part?.geometry) throw new Error('ManifoldEvaluator.fitAgainst: part must be a mesh with geometry.');
+    const {preserveMaterial = true} = options;
+    const raw = (Array.isArray(targets) ? targets : [targets]).flat().filter(Boolean);
+    const seen = new Set([part]), targetMeshes = [];
+    for (const t of raw) {
+      if (t.isMesh && t.geometry) {
+        if (!seen.has(t)) { seen.add(t); targetMeshes.push(t); }
+      } else if (typeof t.traverse === 'function') {
+        t.traverse(o => {
+          if (o.isMesh && o.geometry && !seen.has(o)) { seen.add(o); targetMeshes.push(o); }
+        });
+      }
+    }
+    updateAncestors(part);
+    for (const t of targetMeshes) updateAncestors(t);
+    const partInv = part.matrixWorld.clone().invert();
+    const identity = new THREE.Matrix4();
+    const partBaseMat = Array.isArray(part.material) ? part.material[0] : part.material;
+    const names = this.attributes.length ? [...this.attributes] : ['position'];
+    const widths = resolveWidths(names, part.geometry, ...targetMeshes.map(t => t.geometry));
+    const live = new Set();
+    const drop = s => { live.delete(s.man); s.man.delete(); };
+    let out;
+    try {
+      let acc = this._brushState(part, identity, names, widths, part.name || 'part', live);
+      for (let i = 0; i < targetMeshes.length; i++) {
+        const t = targetMeshes[i];
+        const tb = (preserveMaterial || !t.material)
+          ? Object.assign(Object.create(Object.getPrototypeOf(t)), t, {material: partBaseMat})
+          : t;
+        const toPartLocal = new THREE.Matrix4().multiplyMatrices(partInv, t.matrixWorld);
+        const sub = this._brushState(tb, toPartLocal, names, widths, t.name || `target_${i}`, live);
+        const next = this._combineSolids(acc, sub, SUBTRACTION, () => [
+          this._brushState(part, identity, names, widths, part.name || 'part', live),
+          this._brushState(tb, toPartLocal, names, widths, t.name || `target_${i}`, live),
+        ], live);
+        drop(acc); drop(sub);
+        acc = next;
+      }
+      out = makeBrush(part);
+      this._emitMesh(out, identity, acc, names, widths, live);
+    } finally {
+      for (const m of live) m.delete();
+    }
+    if (preserveMaterial && !Array.isArray(part.material) && Array.isArray(out.material) && out.material.length === 1) {
+      out.material = out.material[0];
+      out.geometry.clearGroups();
+    }
+    out.name = part.name;
+    out.position.copy(part.position);
+    out.quaternion.copy(part.quaternion);
+    out.scale.copy(part.scale);
+    out.updateMatrix();
+    out.matrixWorld.copy(part.matrixWorld);
+    return out;
+  }
+
+  _brushState(brush, toFrame, names, widths, label, live) {
+    const s = toManifold(brush, toFrame, names, widths, label, this.useGroups);
+    live.add(s.man);
+    const mats = this.useGroups
+      ? (Array.isArray(brush.material) ? brush.material : Array.from({length: Math.max(0, ...s.groups.map(gr => gr.materialIndex)) + 1}, () => brush.material))
+      : [Array.isArray(brush.material) ? brush.material[0] : brush.material];
+    const slot = new Map(), flip = new Map();
+    s.groups.forEach((gr, gi) => { slot.set(s.id0 + gi, this.useGroups ? gr.materialIndex : 0); flip.set(s.id0 + gi, false); });
+    return {man: s.man, mats, slot, flip};
+  }
+
+  _combineSolids(A, B, op, copies, live) {
+    const mats = [...A.mats, ...B.mats], offset = A.mats.length;
+    const slot = new Map(), flip = new Map();
+    const tag = (S, matOff, inv) => {
+      for (const [id, s] of S.slot) {
+        slot.set(id, this.useGroups ? s + matOff : 0);
+        flip.set(id, inv ? !S.flip.get(id) : S.flip.get(id));
+      }
+    };
+    let result;
+    if (op === ADDITION) { result = A.man.add(B.man); tag(A, 0, false); tag(B, offset, false); }
+    else if (op === SUBTRACTION) { result = A.man.subtract(B.man); tag(A, 0, false); tag(B, offset, true); }
+    else if (op === REVERSE_SUBTRACTION) { result = B.man.subtract(A.man); tag(A, 0, true); tag(B, offset, false); }
+    else if (op === INTERSECTION) { result = A.man.intersect(B.man); tag(A, 0, false); tag(B, offset, false); }
+    else if (op === DIFFERENCE) {
+      const [A2, B2] = copies();
+      const left = A.man.subtract(B.man), right = B2.man.subtract(A2.man);
+      try { result = left.add(right); } finally { left.delete(); right.delete(); live.delete(A2.man); A2.man.delete(); live.delete(B2.man); B2.man.delete(); }
+      tag(A, 0, false); tag(B, offset, true); tag(A2, 0, true); tag(B2, offset, false);
+    } else throw new Error(`ManifoldEvaluator: ${operationName(op)} leaves non-manifold surfaces by design; use SUBTRACTION or INTERSECTION for a closed solid`);
+    live.add(result);
+    if (result.status() !== 'NoError') throw new Error(`ManifoldEvaluator: ${operationName(op)} produced ${result.status()}`);
+    if (result.numTri() > 0) {
+      const bb = result.boundingBox();
+      const S = Math.max(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2], 1e-9);
+      const minThick = Math.max(result.tolerance() * 4, 5e-7 * S);
+      const parts = result.decompose();
+      try {
+        const kept = [];
+        for (const c of parts) {
+          const av = Math.abs(c.volume()), a = c.surfaceArea();
+          if (av > 0 && a > 0 && (2 * av / a) > minThick) kept.push(c);
+        }
+        if (kept.length !== parts.length) {
+          const cleaned = Manifold.compose(kept);
+          live.delete(result); result.delete();
+          result = cleaned; live.add(result);
+        }
+      } finally {
+        for (const c of parts) c.delete();
+      }
+    }
+    return {man: result, mats, slot, flip};
+  }
+
+  _emitMesh(target, matrixWorld, state, names, widths, live) {
+    let man = state.man;
+    const {mats, slot, flip} = state;
+    const vRef = Math.abs(man.volume());
+    const canonical = new Map(), canon = s => { if (!this.useGroups || !this.consolidateGroups) return s; if (!canonical.has(mats[s])) canonical.set(mats[s], s); return canonical.get(mats[s]); };
+    const usedMats = new Set();
+    let hasFlipped = false;
+    for (const id of man.getMesh().runOriginalID) {
+      const s = slot.get(id) ?? 0;
+      usedMats.add(this.useGroups ? canon(s) : 0);
+      if (flip.get(id)) hasFlipped = true;
+    }
+    const singleMat = usedMats.size <= 1;
+    const onlySlot = usedMats.size ? [...usedMats][0] : 0;
+
+    // Run simplify inside 64-bit WASM before pinched repair so micro-chord collapses never suffer Float32 quantization drift.
+    let usedAsOrig = false;
+    if (this.simplifyTolerance > 0 && man.numTri() > 0) {
+      const bb = man.boundingBox();
+      const S = Math.max(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2], 1e-9);
+      const sl0 = countSliversManifold(man, S);
+      if (sl0 > 0) {
+        let base = null, cand = null;
+        try {
+          base = singleMat ? man.asOriginal() : man;
+          cand = base.simplify(this.simplifyTolerance * S);
+          if (singleMat && base) { base.delete(); base = null; }
+          const dv = Math.abs(Math.abs(cand.volume()) - vRef) / Math.max(vRef, 1e-12);
+          if (cand.status() === 'NoError' && cand.numTri() > 0 && dv < 5e-4 && countSliversManifold(cand, S) < sl0) {
+            live.delete(man); man.delete();
+            man = cand; live.add(man);
+            cand = null;
+            usedAsOrig = singleMat;
+          }
+        } catch { /* keep original manifold */ } finally {
+          if (singleMat && base) base.delete();
+          if (cand) cand.delete();
+        }
+      }
+    }
+
+    const repaired = repairPinchedManifold(man);
+    if (repaired) {
+      live.delete(man); man.delete();
+      man = repaired; live.add(man);
+    }
+
+    const mesh = man.getMesh();
+    const np = mesh.numProp, vp = mesh.vertProperties, tv = mesh.triVerts, nTri = tv.length / 3;
+    const triSlot = new Int32Array(nTri), triFlip = new Uint8Array(nTri);
+    if (usedAsOrig) {
+      triSlot.fill(onlySlot);
+    } else {
+      for (let r = 0; r < mesh.runOriginalID.length; r++) {
+        for (let t = mesh.runIndex[r] / 3; t < mesh.runIndex[r + 1] / 3; t++) {
+          triSlot[t] = slot.get(mesh.runOriginalID[r]) ?? 0;
+          triFlip[t] = flip.get(mesh.runOriginalID[r]) ? 1 : 0;
+        }
+      }
+    }
+
+    const order = usedAsOrig
+      ? Array.from({length: nTri}, (_, t) => t)
+      : Array.from({length: nTri}, (_, t) => t).sort((x, y) => (this.useGroups ? canon(triSlot[x]) - canon(triSlot[y]) : 0) || x - y);
+    const compact = new Map(), outMats = [], groups = [], corner = new Map(), rows = [], index = [];
+    let posAt = 0, normalAt = -1, tangentAt = -1, tangentW = 0, at = 0;
+    names.forEach((nm, k) => {
+      if (nm === 'position') posAt = at;
+      if (nm === 'normal') normalAt = at;
+      if (nm === 'tangent') { tangentAt = at; tangentW = widths[k]; }
+      at += widths[k];
+    });
+    for (let oi = 0; oi < nTri; oi++) {
+      const t = order[oi], s = usedAsOrig ? onlySlot : (this.useGroups ? canon(triSlot[t]) : 0);
+      const triRows = [], triKeys = [];
+      for (let c = 0; c < 3; c++) {
+        triRows.push(Array.from(vp.subarray(tv[t * 3 + c] * np, tv[t * 3 + c] * np + np)));
+      }
+      let needFlip = Boolean(triFlip[t]);
+      if (usedAsOrig && hasFlipped && normalAt >= 0) {
+        const p0 = triRows[0], p1 = triRows[1], p2 = triRows[2];
+        const ux = p1[posAt] - p0[posAt], uy = p1[posAt + 1] - p0[posAt + 1], uz = p1[posAt + 2] - p0[posAt + 2];
+        const vx = p2[posAt] - p0[posAt], vy = p2[posAt + 1] - p0[posAt + 1], vz = p2[posAt + 2] - p0[posAt + 2];
+        const fnx = uy * vz - uz * vy, fny = uz * vx - ux * vz, fnz = ux * vy - uy * vx;
+        const nx = p0[normalAt] + p1[normalAt] + p2[normalAt];
+        const ny = p0[normalAt + 1] + p1[normalAt + 1] + p2[normalAt + 1];
+        const nz = p0[normalAt + 2] + p1[normalAt + 2] + p2[normalAt + 2];
+        if (fnx * nx + fny * ny + fnz * nz < 0) needFlip = true;
+      }
+      for (let c = 0; c < 3; c++) {
+        const row = triRows[c];
+        if (needFlip) {
+          if (normalAt >= 0) for (let k = 0; k < 3; k++) row[normalAt + k] = -row[normalAt + k];
+          if (tangentAt >= 0) for (let k = 0; k < Math.min(3, tangentW); k++) row[tangentAt + k] = -row[tangentAt + k];
+        }
+        triKeys.push(row.join(','));
+      }
+      if (triKeys[0] === triKeys[1] || triKeys[1] === triKeys[2] || triKeys[0] === triKeys[2]) continue;
+      if (!compact.has(s)) { compact.set(s, outMats.length); outMats.push(mats[s]); }
+      const matIdx = compact.get(s), last = groups[groups.length - 1];
+      if (last && last.materialIndex === matIdx) last.count += 3; else groups.push({start: index.length, count: 3, materialIndex: matIdx});
+      for (let c = 0; c < 3; c++) {
+        let id = corner.get(triKeys[c]);
+        if (id === undefined) { id = rows.length; corner.set(triKeys[c], id); rows.push(triRows[c]); }
+        index.push(id);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    let off = 0;
+    names.forEach((nm, k) => {
+      const w = widths[k], arr = new Float32Array(rows.length * w);
+      rows.forEach((row, i) => {
+        if (nm === 'normal') { const l = Math.hypot(row[off], row[off + 1], row[off + 2]) || 1; for (let c = 0; c < 3; c++) arr[i * 3 + c] = row[off + c] / l; }
+        else if (nm === 'tangent') {
+          const n3 = Math.min(3, w), l = n3 === 3 ? (Math.hypot(row[off], row[off + 1], row[off + 2]) || 1) : 1;
+          for (let c = 0; c < n3; c++) arr[i * w + c] = row[off + c] / l;
+          if (w >= 4) arr[i * w + 3] = row[off + 3] < 0 ? -1 : 1;
+          for (let c = 4; c < w; c++) arr[i * w + c] = row[off + c];
+        } else for (let c = 0; c < w; c++) arr[i * w + c] = row[off + c];
+      });
+      geometry.setAttribute(nm, new THREE.BufferAttribute(arr, w));
+      off += w;
+    });
+    geometry.setIndex(rows.length > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
+    if (this.useGroups) groups.forEach(gr => geometry.addGroup(gr.start, gr.count, gr.materialIndex));
+    flipSliversInGeometry(geometry);
+    target.geometry = geometry;
+    target.material = this.useGroups ? (this.removeUnusedMaterials ? outMats : mats) : mats[0];
+    target.disposeCacheData?.();
+    target.markUpdated?.();
+    matrixWorld.decompose(target.position, target.quaternion, target.scale);
+    target.updateMatrix();
+    target.matrixWorld.copy(matrixWorld);
+    live.delete(man); man.delete();
+    return target;
+  }
+}
+
+export class SolidSweepGeometry extends THREE.BufferGeometry {
+  constructor(sections = [], options = {}) {
+    const {
+      capStart = true,
+      capEnd = true,
+      closeLoop = false,
+      swapUv = false,
+      symmetricAxis = null,
+      creaseAngle = 0,
+    } = options;
+    super();
+    this.type = 'SolidSweepGeometry';
+    validateCreaseAngle(creaseAngle, 'SolidSweepGeometry');
+    this.parameters = {sections, options: {capStart, capEnd, closeLoop, swapUv, symmetricAxis, creaseAngle}};
+    if (!sections || sections.length === 0) return;
+    if (sections.length < 2) throw new Error('SolidSweepGeometry: need at least 2 sections.');
+    const M = sections[0]?.length ?? 0;
+    if (M < 3) throw new Error('SolidSweepGeometry: each section must have at least 3 points.');
+    const rings = sections.map((sec, si) => {
+      if (!sec || sec.length !== M) throw new Error(`SolidSweepGeometry: section ${si} length (${sec?.length}) does not match ${M}.`);
+      return sec.map((p, pi) => {
+        const v = p instanceof THREE.Vector3 ? p.clone() : new THREE.Vector3(p?.[0], p?.[1], p?.[2]);
+        if (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) {
+          throw new Error(`SolidSweepGeometry: section[${si}][${pi}] has non-finite coordinates (${v.x}, ${v.y}, ${v.z})`);
+        }
+        return v;
+      });
+    });
+    const rows = closeLoop ? [...rings, rings[0].map(p => p.clone())] : rings;
+    const R = rows.length;
+    const centroids = rows.map(r => {
+      const c = new THREE.Vector3();
+      for (const p of r) c.add(p);
+      return c.divideScalar(M);
+    });
+    const vCoord = new Float64Array(R);
+    let totalLen = 0;
+    for (let i = 1; i < R; i++) { totalLen += centroids[i].distanceTo(centroids[i - 1]); vCoord[i] = totalLen; }
+    for (let i = 0; i < R; i++) vCoord[i] = totalLen > 1e-12 ? vCoord[i] / totalLen : (i / (R - 1));
+
+    const cols = M + 1;
+    const positions = [], uvs = [], indices = [];
+    for (let i = 0; i < R; i++) {
+      const ring = rows[i];
+      const uRing = new Float64Array(cols);
+      let perim = 0;
+      for (let j = 1; j <= M; j++) { perim += ring[j % M].distanceTo(ring[j - 1]); uRing[j] = perim; }
+      for (let j = 0; j < cols; j++) {
+        const p = ring[j % M];
+        const u = perim > 1e-12 ? uRing[j] / perim : (j / M);
+        const v = vCoord[i];
+        positions.push(p.x, p.y, p.z);
+        if (swapUv) uvs.push(v, u); else uvs.push(u, v);
+      }
+    }
+    const axIdx = symmetricAxis === 'x' || symmetricAxis === 'y' || symmetricAxis === 'z' ? 'xyz'.indexOf(symmetricAxis) : -1;
+    const comp = (p, k) => (k === 0 ? p.x : k === 1 ? p.y : p.z);
+    for (let i = 0; i < R - 1; i++) {
+      const rA = rows[i], rB = rows[i + 1];
+      for (let j = 0; j < M; j++) {
+        const a = i * cols + j, b = a + 1, c = (i + 1) * cols + j + 1, d = (i + 1) * cols + j;
+        if (axIdx >= 0) {
+          const mid = 0.25 * (comp(rA[j], axIdx) + comp(rA[(j + 1) % M], axIdx) + comp(rB[(j + 1) % M], axIdx) + comp(rB[j], axIdx));
+          if (mid < -1e-9) indices.push(a, b, c, a, c, d);
+          else indices.push(a, b, d, b, c, d);
+        } else {
+          indices.push(a, b, d, b, c, d);
+        }
+      }
+    }
+    const wallTriEnd = indices.length;
+
+    const addCap = (ring, reverseOrder) => {
+      const cent = new THREE.Vector3();
+      for (const p of ring) cent.add(p);
+      cent.divideScalar(M);
+      const capN = new THREE.Vector3();
+      for (let j = 0; j < M; j++) {
+        const p0 = ring[j], p1 = ring[(j + 1) % M];
+        capN.x += (p0.y - p1.y) * (p0.z + p1.z);
+        capN.y += (p0.z - p1.z) * (p0.x + p1.x);
+        capN.z += (p0.x - p1.x) * (p0.y + p1.y);
+      }
+      if (capN.lengthSq() < 1e-18) capN.set(0, 1, 0); else capN.normalize();
+      if (reverseOrder) capN.negate();
+      const ref = Math.abs(capN.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+      const right = new THREE.Vector3().crossVectors(ref, capN).normalize();
+      const up = new THREE.Vector3().crossVectors(capN, right).normalize();
+      const pts2d = ring.map(p => {
+        const d = new THREE.Vector3().subVectors(p, cent);
+        return new THREE.Vector2(d.dot(right), d.dot(up));
+      });
+      let uMin = Infinity, uMax = -Infinity, vMin = Infinity, vMax = -Infinity;
+      for (const q of pts2d) {
+        if (q.x < uMin) uMin = q.x; if (q.x > uMax) uMax = q.x;
+        if (q.y < vMin) vMin = q.y; if (q.y > vMax) vMax = q.y;
+      }
+      const spanU = Math.max(uMax - uMin, 1e-9), spanV = Math.max(vMax - vMin, 1e-9);
+      const base = positions.length / 3;
+      const pushVert = (p, uv2) => {
+        positions.push(p.x, p.y, p.z);
+        const u = (uv2.x - uMin) / spanU, v = (uv2.y - vMin) / spanV;
+        if (swapUv) uvs.push(v, u); else uvs.push(u, v);
+      };
+      for (let j = 0; j < M; j++) pushVert(ring[j], pts2d[j]);
+
+      // Star-shapedness test in the 2D cap plane: preserves exact symmetric fan when valid, falls back to earcut otherwise.
+      let fanSign = 0, starOk = true;
+      for (let j = 0; j < M; j++) {
+        const p0 = pts2d[j], p1 = pts2d[(j + 1) % M];
+        const cr = p0.x * p1.y - p0.y * p1.x;
+        if (Math.abs(cr) <= 1e-12) { starOk = false; break; }
+        const s = cr > 0 ? 1 : -1;
+        if (fanSign === 0) fanSign = s; else if (s !== fanSign) { starOk = false; break; }
+      }
+      const capTris = [];
+      if (starOk) {
+        const ci = positions.length / 3;
+        pushVert(cent, new THREE.Vector2(0, 0));
+        for (let j = 0; j < M; j++) {
+          const j1 = (j + 1) % M;
+          // At row 0 (capStart), side quads traverse j -> j+1, so cap must traverse j+1 -> j.
+          // At row R-1 (capEnd), side quads traverse j+1 -> j, so cap must traverse j -> j+1.
+          if (reverseOrder) capTris.push([ci, base + j1, base + j]);
+          else capTris.push([ci, base + j, base + j1]);
+        }
+      } else {
+        const tris = THREE.ShapeUtils.triangulateShape(pts2d, []);
+        let forwardEdge = false, backwardEdge = false;
+        for (const [i0, i1, i2] of tris) {
+          for (const [e0, e1] of [[i0, i1], [i1, i2], [i2, i0]]) {
+            if ((e0 + 1) % M === e1) forwardEdge = true;
+            else if ((e1 + 1) % M === e0) backwardEdge = true;
+          }
+        }
+        const needFlip = reverseOrder ? (forwardEdge && !backwardEdge) : (backwardEdge && !forwardEdge);
+        for (const [i0, i1, i2] of tris) {
+          if (needFlip) capTris.push([base + i0, base + i2, base + i1]);
+          else capTris.push([base + i0, base + i1, base + i2]);
+        }
+      }
+      for (const t of capTris) indices.push(t[0], t[1], t[2]);
+    };
+
+    if (!closeLoop) {
+      if (capStart) addCap(rows[0], true);
+      if (capEnd) addCap(rows[R - 1], false);
+    }
+
+    this.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    this.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    if (closeLoop || (capStart && capEnd)) {
+      if (signedVolumeOf(this.attributes.position, indices) < 0) flipTriangleWinding(indices);
+    }
+    const vertCount = positions.length / 3;
+    this.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(indices, 1) : new THREE.Uint16BufferAttribute(indices, 1));
+    this.computeVertexNormals();
+    // Weld shading across UV seam columns (and loop start/end when closeLoop) without breaking UVs.
+    const nrmAttr = this.attributes.normal;
+    const avgPair = (a0, b0) => {
+      const ax = nrmAttr.getX(a0) + nrmAttr.getX(b0);
+      const ay = nrmAttr.getY(a0) + nrmAttr.getY(b0);
+      const az = nrmAttr.getZ(a0) + nrmAttr.getZ(b0);
+      const l = Math.hypot(ax, ay, az) || 1;
+      nrmAttr.setXYZ(a0, ax / l, ay / l, az / l);
+      nrmAttr.setXYZ(b0, ax / l, ay / l, az / l);
+    };
+    for (let i = 0; i < R; i++) avgPair(i * cols, i * cols + M);
+    if (closeLoop) {
+      for (let j = 0; j < cols; j++) avgPair(j, (R - 1) * cols + j);
+    }
+    nrmAttr.needsUpdate = true;
+
+    if (creaseAngle > 0 && wallTriEnd > 0) {
+      const creased = applyCreasedNormals(this, creaseAngle);
+      for (const k of Object.keys(this.attributes)) this.deleteAttribute(k);
+      for (const [k, v] of Object.entries(creased.attributes)) this.setAttribute(k, v);
+      this.setIndex(creased.index);
+    }
+  }
+
+  static alongCurve(curve, options = {}) {
+    const {
+      steps = 16,
+      radialSegments = 12,
+      radius = 0.05,
+      profile = null,
+      twist = 0,
+      up = null,
+      capStart = true,
+      capEnd = true,
+      closeLoop = false,
+      swapUv = false,
+      symmetricAxis = null,
+      creaseAngle = 0,
+    } = options;
+    validateCreaseAngle(creaseAngle, 'SolidSweepGeometry.alongCurve');
+    const pts = [], tan = [];
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      pts.push(curve.getPointAt(t));
+      tan.push(curve.getTangentAt(t).normalize());
+    }
+    const N = new Array(steps + 1), B = new Array(steps + 1);
+    let n0;
+    if (up) {
+      const u = up instanceof THREE.Vector3 ? up.clone() : new THREE.Vector3(up[0], up[1], up[2]);
+      n0 = u.addScaledVector(tan[0], -u.dot(tan[0]));
+      if (n0.lengthSq() < 1e-10) n0 = null;
+      else n0.normalize();
+    }
+    if (!n0) {
+      const ref = Math.abs(tan[0].y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+      n0 = new THREE.Vector3().crossVectors(ref, tan[0]).normalize();
+    }
+    N[0] = n0;
+    B[0] = new THREE.Vector3().crossVectors(tan[0], N[0]).normalize();
+    const q = new THREE.Quaternion();
+    for (let i = 0; i < steps; i++) {
+      q.setFromUnitVectors(tan[i], tan[i + 1]);
+      const ni = N[i].clone().applyQuaternion(q);
+      ni.addScaledVector(tan[i + 1], -ni.dot(tan[i + 1]));
+      if (ni.lengthSq() < 1e-12) ni.copy(N[i]);
+      ni.normalize();
+      N[i + 1] = ni;
+      B[i + 1] = new THREE.Vector3().crossVectors(tan[i + 1], ni).normalize();
+    }
+    if (closeLoop) {
+      const phi = Math.atan2(N[steps].dot(B[0]), N[steps].dot(N[0]));
+      for (let i = 1; i <= steps; i++) {
+        const ang = -phi * (i / steps);
+        const rotQ = new THREE.Quaternion().setFromAxisAngle(tan[i], ang);
+        N[i] = N[i].clone().applyQuaternion(rotQ).normalize();
+        B[i] = new THREE.Vector3().crossVectors(tan[i], N[i]).normalize();
+      }
+    }
+    const ringCount = closeLoop ? steps : steps + 1;
+    const sections = [];
+    for (let i = 0; i < ringCount; i++) {
+      const t = i / steps, c = pts[i], ni = N[i], bi = B[i];
+      const tw = typeof twist === 'function' ? twist(t) : twist * t;
+      const ring = [];
+      if (Array.isArray(profile)) {
+        for (let j = 0; j < profile.length; j++) {
+          const pr = profile[j], px = pr.x ?? pr[0], py = pr.y ?? pr[1];
+          const ca = Math.cos(tw), sa = Math.sin(tw);
+          const lx = px * ca - py * sa, ly = px * sa + py * ca;
+          ring.push(new THREE.Vector3().copy(c).addScaledVector(ni, lx).addScaledVector(bi, ly));
+        }
+      } else {
+        const rv = typeof radius === 'function' ? radius(t) : radius;
+        const rx = Math.max(1e-6, Array.isArray(rv) ? rv[0] : rv);
+        const rz = Math.max(1e-6, Array.isArray(rv) ? rv[1] : rv);
+        for (let j = 0; j < radialSegments; j++) {
+          const a = (j / radialSegments) * Math.PI * 2 + tw;
+          let lx, ly;
+          if (typeof profile === 'function') {
+            const out = profile(t, a);
+            lx = out[0]; ly = out[1];
+          } else {
+            lx = Math.cos(a) * rx; ly = Math.sin(a) * rz;
+          }
+          ring.push(new THREE.Vector3().copy(c).addScaledVector(ni, lx).addScaledVector(bi, ly));
+        }
+      }
+      sections.push(ring);
+    }
+    return new SolidSweepGeometry(sections, {capStart, capEnd, closeLoop, swapUv, symmetricAxis, creaseAngle});
+  }
+
+  static fromStations(stations, options = {}) {
+    const {
+      radialSegments = 16,
+      capStart = true,
+      capEnd = true,
+      swapUv = false,
+      symmetricAxis = 'auto',
+      creaseAngle = 0,
+    } = options;
+    if (!Array.isArray(stations) || stations.length < 2) {
+      throw new Error('SolidSweepGeometry.fromStations: stations must be an array of at least 2 objects with {y, rx[, rz, rzF, rzB, n, cx, cz, rot]}');
+    }
+    if (!Number.isInteger(radialSegments) || radialSegments < 3) {
+      throw new Error(`SolidSweepGeometry.fromStations: radialSegments must be an integer >= 3 (got ${radialSegments})`);
+    }
+    validateCreaseAngle(creaseAngle, 'SolidSweepGeometry.fromStations');
+    const spow = (v, p) => Math.sign(v) * Math.pow(Math.abs(v), p);
+    const sections = stations.map((st, i) => {
+      if (!st || typeof st !== 'object' || !Number.isFinite(st.y) || !Number.isFinite(st.rx) || st.rx <= 0) {
+        const got = st && typeof st === 'object' ? `{${Object.keys(st).join(', ')}}` : String(st);
+        throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite y and positive rx (expected {y, rx[, rz, rzF, rzB, n, cx, cz, rot]}; got ${got})`);
+      }
+      const cx = st.cx ?? 0, cz = st.cz ?? 0;
+      const rx = st.rx, rzF = st.rzF ?? st.rz ?? st.rx, rzB = st.rzB ?? rzF;
+      const nExp = st.n ?? 2.0, rot = st.rot ?? 0;
+      if (!Number.isFinite(rzF) || rzF <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite rzF/rz (got ${rzF})`);
+      if (!Number.isFinite(rzB) || rzB <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite rzB (got ${rzB})`);
+      if (!Number.isFinite(cx) || !Number.isFinite(cz)) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite cx/cz (got ${cx}, ${cz})`);
+      if (!Number.isFinite(rot)) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite rot (got ${rot})`);
+      if (!Number.isFinite(nExp) || nExp <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite n (got ${nExp})`);
+      const p = 2 / nExp;
+      const ring = [];
+      for (let j = 0; j < radialSegments; j++) {
+        const a = (j / radialSegments) * Math.PI * 2 + rot;
+        const ca = Math.cos(a), sa = Math.sin(a);
+        const rz = ca >= 0 ? rzF : rzB;
+        ring.push(new THREE.Vector3(cx + rx * spow(sa, p), st.y, cz + rz * spow(ca, p)));
+      }
+      return ring;
+    });
+    const sym = symmetricAxis === 'auto' ? (stations.every(s => !s.cx) ? 'x' : null) : symmetricAxis;
+    return new SolidSweepGeometry(sections, {capStart, capEnd, closeLoop: false, swapUv, symmetricAxis: sym, creaseAngle});
+  }
+}
+
+export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
+  const pos = geometry?.attributes?.position;
+  if (!pos || pos.count === 0) throw new Error('solidifyGeometry: geometry has no position attribute');
+  if (!Number.isFinite(thickness) || thickness === 0) throw new Error('solidifyGeometry: thickness must be a non-zero finite number');
+  const {offset = 0, creaseAngle = 0} = options;
+  validateCreaseAngle(creaseAngle, 'solidifyGeometry');
+  const effOff = thickness < 0 ? -offset : offset;
+  const tAbs = Math.abs(thickness);
+  const dOuter = tAbs * (0.5 + 0.5 * effOff);
+  const dInner = -tAbs * (0.5 - 0.5 * effOff);
+
+  const n = pos.count, idx = geometry.index?.array, nTri = (idx ? idx.length : n) / 3;
+  geometry.computeBoundingBox();
+  const sz = geometry.boundingBox.getSize(new THREE.Vector3());
+  const Q = Math.max(sz.x, sz.y, sz.z, 1e-9) * 1e-7;
+  const first = new Map(), rep = new Uint32Array(n), uniquePos = [];
+  for (let i = 0; i < n; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const k = `${Math.round(x / Q)},${Math.round(y / Q)},${Math.round(z / Q)}`;
+    let id = first.get(k);
+    if (id === undefined) { id = uniquePos.length / 3; first.set(k, id); uniquePos.push(x, y, z); }
+    rep[i] = id;
+  }
+  const nU = uniquePos.length / 3;
+  const vNorm = new Float64Array(nU * 3);
+  const pA = new THREE.Vector3(), pB = new THREE.Vector3(), pC = new THREE.Vector3();
+  const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), e3 = new THREE.Vector3(), fn = new THREE.Vector3();
+  const halfEdges = new Map();
+  for (let t = 0; t < nTri; t++) {
+    const ia = idx ? idx[t * 3] : t * 3, ib = idx ? idx[t * 3 + 1] : t * 3 + 1, ic = idx ? idx[t * 3 + 2] : t * 3 + 2;
+    const ra = rep[ia], rb = rep[ib], rc = rep[ic];
+    if (ra === rb || rb === rc || ra === rc) continue;
+    pA.set(uniquePos[ra * 3], uniquePos[ra * 3 + 1], uniquePos[ra * 3 + 2]);
+    pB.set(uniquePos[rb * 3], uniquePos[rb * 3 + 1], uniquePos[rb * 3 + 2]);
+    pC.set(uniquePos[rc * 3], uniquePos[rc * 3 + 1], uniquePos[rc * 3 + 2]);
+    fn.crossVectors(e1.subVectors(pB, pA), e2.subVectors(pC, pA));
+    const fl = fn.length();
+    if (fl > 1e-18) {
+      fn.divideScalar(fl);
+      const ang = (u, v) => {
+        const lu = u.length(), lv = v.length();
+        if (lu < 1e-12 || lv < 1e-12) return 0;
+        return Math.acos(Math.max(-1, Math.min(1, u.dot(v) / (lu * lv))));
+      };
+      const wA = ang(e1.subVectors(pB, pA), e2.subVectors(pC, pA));
+      const wB = ang(e1.subVectors(pC, pB), e3.subVectors(pA, pB));
+      const wC = Math.max(0, Math.PI - wA - wB);
+      for (const [r, w] of [[ra, wA], [rb, wB], [rc, wC]]) {
+        vNorm[r * 3] += fn.x * w; vNorm[r * 3 + 1] += fn.y * w; vNorm[r * 3 + 2] += fn.z * w;
+      }
+    }
+    for (const [u, v, iu, iv] of [[ra, rb, ia, ib], [rb, rc, ib, ic], [rc, ra, ic, ia]]) {
+      const key = `${u}>${v}`;
+      if (!halfEdges.has(key)) halfEdges.set(key, {u, v, iu, iv});
+    }
+  }
+  for (let r = 0; r < nU; r++) {
+    const l = Math.hypot(vNorm[r * 3], vNorm[r * 3 + 1], vNorm[r * 3 + 2]);
+    if (l > 1e-12) { vNorm[r * 3] /= l; vNorm[r * 3 + 1] /= l; vNorm[r * 3 + 2] /= l; }
+    else { vNorm[r * 3] = 0; vNorm[r * 3 + 1] = 1; vNorm[r * 3 + 2] = 0; }
+  }
+
+  const uvAttr = geometry.attributes.uv;
+  const outPos = [], outUv = [], outIdx = [];
+  const pushVertex = (x, y, z, u, v) => {
+    const idxOut = outPos.length / 3;
+    outPos.push(x, y, z);
+    outUv.push(u, v);
+    return idxOut;
+  };
+  const getUv = i => (uvAttr ? [uvAttr.getX(i), uvAttr.getY(i)] : [(pos.getX(i) - geometry.boundingBox.min.x) / (sz.x || 1), (pos.getY(i) - geometry.boundingBox.min.y) / (sz.y || 1)]);
+
+  // Outer shell vertices: 0..n-1, Inner shell vertices: n..2n-1 (from welded uniquePos so UV seams share exact coordinates)
+  for (let i = 0; i < n; i++) {
+    const r = rep[i], [u, v] = getUv(i);
+    pushVertex(uniquePos[r * 3] + vNorm[r * 3] * dOuter, uniquePos[r * 3 + 1] + vNorm[r * 3 + 1] * dOuter, uniquePos[r * 3 + 2] + vNorm[r * 3 + 2] * dOuter, u, v);
+  }
+  for (let i = 0; i < n; i++) {
+    const r = rep[i], [u, v] = getUv(i);
+    pushVertex(uniquePos[r * 3] + vNorm[r * 3] * dInner, uniquePos[r * 3 + 1] + vNorm[r * 3 + 1] * dInner, uniquePos[r * 3 + 2] + vNorm[r * 3 + 2] * dInner, u, v);
+  }
+  for (let t = 0; t < nTri; t++) {
+    const a = idx ? idx[t * 3] : t * 3, b = idx ? idx[t * 3 + 1] : t * 3 + 1, c = idx ? idx[t * 3 + 2] : t * 3 + 2;
+    if (rep[a] === rep[b] || rep[b] === rep[c] || rep[a] === rep[c]) continue;
+    outIdx.push(a, b, c);
+  }
+  for (let t = 0; t < nTri; t++) {
+    const a = idx ? idx[t * 3] : t * 3, b = idx ? idx[t * 3 + 1] : t * 3 + 1, c = idx ? idx[t * 3 + 2] : t * 3 + 2;
+    if (rep[a] === rep[b] || rep[b] === rep[c] || rep[a] === rep[c]) continue;
+    outIdx.push(n + a, n + c, n + b);
+  }
+  // Stitch open boundary loops with crisp rim quads.
+  for (const e of halfEdges.values()) {
+    if (halfEdges.has(`${e.v}>${e.u}`)) continue;
+    const uo = e.iu, vo = e.iv, ui = n + e.iu, vi = n + e.iv;
+    const u0 = getUv(e.iu), v0 = getUv(e.iv);
+    const rvO = pushVertex(outPos[vo * 3], outPos[vo * 3 + 1], outPos[vo * 3 + 2], v0[0], v0[1]);
+    const ruO = pushVertex(outPos[uo * 3], outPos[uo * 3 + 1], outPos[uo * 3 + 2], u0[0], u0[1]);
+    const ruI = pushVertex(outPos[ui * 3], outPos[ui * 3 + 1], outPos[ui * 3 + 2], u0[0], Math.max(0, u0[1] - 0.05));
+    const rvI = pushVertex(outPos[vi * 3], outPos[vi * 3 + 1], outPos[vi * 3 + 2], v0[0], Math.max(0, v0[1] - 0.05));
+    outIdx.push(rvO, ruO, ruI, rvO, ruI, rvI);
+  }
+
+  let res = new THREE.BufferGeometry();
+  res.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+  res.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+  if (signedVolumeOf(res.attributes.position, outIdx) < 0) flipTriangleWinding(outIdx);
+  const vertCount = outPos.length / 3;
+  res.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
+  if (creaseAngle > 0) res = applyCreasedNormals(res, creaseAngle);
+  else res.computeVertexNormals();
+  return res;
+}
+
+export function projectBoxUV(geometry, options = {}) {
+  const pos = geometry?.attributes?.position;
+  if (!pos || pos.count === 0) return geometry;
+  const {scale = null, normalized = true, overwrite = true} = options;
+  const existingUv = geometry.attributes.uv;
+  if (!overwrite && existingUv && existingUv.count === pos.count) {
+    let finite = true;
+    for (let i = 0; i < existingUv.array.length; i++) if (!Number.isFinite(existingUv.array[i])) { finite = false; break; }
+    if (finite) return geometry;
+  }
+  geometry.computeBoundingBox();
+  const bb = geometry.boundingBox, sz = bb.getSize(new THREE.Vector3());
+  const sx = sz.x || 1, sy = sz.y || 1, sz0 = sz.z || 1;
+  const idx = geometry.index?.array;
+  const nTri = (idx ? idx.length : pos.count) / 3;
+  const groups = geometry.groups?.length ? geometry.groups.map(g => ({...g})) : [{start: 0, count: nTri * 3, materialIndex: 0}];
+  const attrNames = Object.keys(geometry.attributes).filter(k => k !== 'uv');
+  const outBuf = Object.fromEntries(attrNames.map(k => [k, []]));
+  const outUv = [], outIdx = [], newGroups = [], cornerMap = new Map();
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), fn = new THREE.Vector3();
+
+  const proj = (vi, plane, topUp) => {
+    const x = pos.getX(vi), y = pos.getY(vi), z = pos.getZ(vi);
+    if (scale > 0) {
+      if (plane === 0) return [x / scale, topUp ? -z / scale : z / scale];
+      if (plane === 1) return [z / scale, y / scale];
+      return [x / scale, y / scale];
+    }
+    const px = normalized ? (x - bb.min.x) / sx : x;
+    const py = normalized ? (y - bb.min.y) / sy : y;
+    const pz = normalized ? (topUp ? (bb.max.z - z) / sz0 : (z - bb.min.z) / sz0) : (topUp ? -z : z);
+    if (plane === 0) return [px, pz];
+    if (plane === 1) return [pz, py];
+    return [px, py];
+  };
+  const copyAttrs = vi => {
+    for (const k of attrNames) {
+      const attr = geometry.attributes[k], w = attr.itemSize, dst = outBuf[k];
+      for (let d = 0; d < w; d++) dst.push(attr.getComponent(vi, d));
+    }
+  };
+
+  for (const gr of groups) {
+    const t0 = Math.floor(gr.start / 3), tEnd = Math.min(nTri, Math.floor((gr.start + Math.min(gr.count, nTri * 3 - gr.start)) / 3));
+    const gStart = outIdx.length;
+    for (let t = t0; t < tEnd; t++) {
+      const i0 = idx ? idx[t * 3] : t * 3, i1 = idx ? idx[t * 3 + 1] : t * 3 + 1, i2 = idx ? idx[t * 3 + 2] : t * 3 + 2;
+      a.fromBufferAttribute(pos, i0); b.fromBufferAttribute(pos, i1); c.fromBufferAttribute(pos, i2);
+      fn.crossVectors(e1.subVectors(b, a), e2.subVectors(c, a));
+      const nx = Math.abs(fn.x), ny = Math.abs(fn.y), nz = Math.abs(fn.z);
+      const plane = ny >= nx && ny >= nz ? 0 : (nx >= nz ? 1 : 2);
+      const topUp = fn.y > 0;
+      for (const vi of [i0, i1, i2]) {
+        const [u, v] = proj(vi, plane, topUp);
+        const ck = `${vi}|${Math.round(u * 1e6)},${Math.round(v * 1e6)}`;
+        let id = cornerMap.get(ck);
+        if (id === undefined) {
+          id = outUv.length / 2;
+          cornerMap.set(ck, id);
+          copyAttrs(vi);
+          outUv.push(u, v);
+        }
+        outIdx.push(id);
+      }
+    }
+    const count = outIdx.length - gStart;
+    if (count > 0 && geometry.groups?.length) newGroups.push({start: gStart, count, materialIndex: gr.materialIndex});
+  }
+
+  for (const k of attrNames) {
+    const attr = geometry.attributes[k], Ctor = attr.array.constructor;
+    geometry.setAttribute(k, new THREE.BufferAttribute(new Ctor(outBuf[k]), attr.itemSize, attr.normalized));
+  }
+  const vertCount = outUv.length / 2;
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+  geometry.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
+  geometry.clearGroups();
+  for (const g of newGroups) geometry.addGroup(g.start, g.count, g.materialIndex);
+  return geometry;
+}
+
+export function symmetrizeMesh(mesh, options = {}) {
+  const {axis = 'x', keepPositive = true} = options;
+  if (!['x', 'y', 'z'].includes(axis)) throw new Error(`symmetrizeMesh: axis must be 'x', 'y', or 'z' (got '${axis}')`);
+  if (!mesh?.geometry) throw new Error('symmetrizeMesh: mesh must have geometry');
+  updateAncestors(mesh);
+  const ev = new ManifoldEvaluator();
+  const names = ev.attributes.length ? [...ev.attributes] : ['position'];
+  const widths = resolveWidths(names, mesh.geometry);
+  let normalAt = -1, tangentAt = -1, tangentW = 0, at = 0;
+  names.forEach((nm, k) => { if (nm === 'normal') normalAt = at; if (nm === 'tangent') { tangentAt = at; tangentW = widths[k]; } at += widths[k]; });
+  const ax = 'xyz'.indexOf(axis), planeN = [ax === 0 ? 1 : 0, ax === 1 ? 1 : 0, ax === 2 ? 1 : 0];
+  const live = new Set();
+  try {
+    const A = ev._brushState(mesh, mesh.matrixWorld, names, widths, mesh.name || 'mesh', live);
+    const [posHalf, negHalf] = A.man.splitByPlane(planeN, 0);
+    live.add(posHalf); live.add(negHalf);
+    const half = keepPositive ? posHalf : negHalf;
+    const discard = keepPositive ? negHalf : posHalf;
+    live.delete(A.man); A.man.delete();
+    live.delete(discard); discard.delete();
+    const hm = half.getMesh();
+    if (hm.triVerts.length === 0) {
+      const empty = makeBrush(mesh, new THREE.BufferGeometry(), mesh.material);
+      empty.name = mesh.name;
+      return empty;
+    }
+    const bb = half.boundingBox();
+    const S = Math.max(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2], 1e-9);
+    const snapEps = Math.max(S * 1e-7, 1e-9);
+    const np = hm.numProp, nv = hm.vertProperties.length / np;
+    const hVp = new Float32Array(hm.vertProperties), mVp = new Float32Array(hm.vertProperties);
+    const mTv = new Uint32Array(hm.triVerts);
+    for (let i = 0; i < nv; i++) {
+      if (Math.abs(hVp[i * np + ax]) < snapEps) {
+        hVp[i * np + ax] = 0;
+        mVp[i * np + ax] = 0;
+      } else {
+        mVp[i * np + ax] = -mVp[i * np + ax];
+      }
+      if (normalAt >= 0) mVp[i * np + normalAt + ax] = -mVp[i * np + normalAt + ax];
+      if (tangentAt >= 0) {
+        mVp[i * np + tangentAt + ax] = -mVp[i * np + tangentAt + ax];
+        if (tangentW >= 4) mVp[i * np + tangentAt + 3] = -mVp[i * np + tangentAt + 3];
+      }
+    }
+    for (let t = 0; t < mTv.length; t += 3) {
+      const tmp = mTv[t + 1]; mTv[t + 1] = mTv[t + 2]; mTv[t + 2] = tmp;
+    }
+    const hM = Manifold.ofMesh(new ManifoldMesh({
+      numProp: np, vertProperties: hVp, triVerts: hm.triVerts,
+      mergeFromVert: hm.mergeFromVert, mergeToVert: hm.mergeToVert,
+      runIndex: hm.runIndex, runOriginalID: hm.runOriginalID,
+    }));
+    live.add(hM);
+    const mM = Manifold.ofMesh(new ManifoldMesh({
+      numProp: np, vertProperties: mVp, triVerts: mTv,
+      mergeFromVert: hm.mergeFromVert, mergeToVert: hm.mergeToVert,
+      runIndex: hm.runIndex, runOriginalID: hm.runOriginalID,
+    }));
+    live.add(mM);
+    live.delete(half); half.delete();
+    const joined = hM.add(mM);
+    live.add(joined);
+    live.delete(hM); hM.delete();
+    live.delete(mM); mM.delete();
+    if (joined.status() !== 'NoError') throw new Error(`symmetrizeMesh: mirror union produced ${joined.status()}`);
+    const out = makeBrush(mesh);
+    ev._emitMesh(out, new THREE.Matrix4(), {man: joined, mats: A.mats, slot: A.slot, flip: A.flip}, names, widths, live);
+    if (!Array.isArray(mesh.material) && Array.isArray(out.material) && out.material.length === 1) {
+      out.material = out.material[0];
+      out.geometry.clearGroups();
+    }
+    out.name = mesh.name;
+    return out;
+  } finally {
+    for (const m of live) m.delete();
+  }
+}
+
+export function mirrorSubtree(object, options = {}) {
+  const {axis = 'x', pairs = ['_L', '_R']} = options;
+  if (!['x', 'y', 'z'].includes(axis)) throw new Error(`mirrorSubtree: axis must be 'x', 'y', or 'z' (got '${axis}')`);
+  const cloned = object.clone(true);
+  object.updateMatrix();
+  const ref = new THREE.Matrix4().makeScale(axis === 'x' ? -1 : 1, axis === 'y' ? -1 : 1, axis === 'z' ? -1 : 1);
+  new THREE.Matrix4().multiplyMatrices(ref, object.matrix).decompose(cloned.position, cloned.quaternion, cloned.scale);
+  cloned.updateMatrix();
+  if (Array.isArray(pairs) && pairs.length === 2 && pairs[0] && pairs[1]) {
+    const [A, B] = pairs, esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rA = new RegExp(`${esc(A)}([A-Za-z0-9]*)$`), rB = new RegExp(`${esc(B)}([A-Za-z0-9]*)$`);
+    cloned.traverse(o => {
+      if (!o.name) return;
+      if (rA.test(o.name)) o.name = o.name.replace(rA, B + '$1');
+      else if (rB.test(o.name)) o.name = o.name.replace(rB, A + '$1');
+    });
+  }
+  return cloned;
+}
+
+export function bevelMesh(mesh, radius, options = {}) {
+  if (!mesh?.geometry?.attributes?.position) throw new Error('bevelMesh: mesh must have geometry with a position attribute');
+  if (!Number.isFinite(radius) || radius <= 0) throw new Error(`bevelMesh: radius must be a positive finite number (got ${radius})`);
+  const {
+    style = 'chamfer',
+    edges = 'convex',
+    segments = style === 'fillet' ? 8 : 4,
+    creaseAngle = style === 'fillet' ? Math.PI / 3 : Math.PI / 5,
+    simplifyTolerance = 1e-4,
+    uv = true,
+  } = options;
+  if (style !== 'chamfer' && style !== 'fillet') throw new Error(`bevelMesh: style must be 'chamfer' or 'fillet' (got '${style}')`);
+  if (edges !== 'convex' && edges !== 'concave' && edges !== 'both') throw new Error(`bevelMesh: edges must be 'convex', 'concave', or 'both' (got '${edges}')`);
+  if (!Number.isInteger(segments) || segments < 4) {
+    throw new Error(`bevelMesh: segments is the bevel-kernel sphere resolution and must be an integer >= 4 (4 = chamfer, 8+ = fillet; got ${segments})`);
+  }
+  validateCreaseAngle(creaseAngle, 'bevelMesh');
+  if (!Number.isFinite(simplifyTolerance) || simplifyTolerance < 0) throw new Error(`bevelMesh: simplifyTolerance must be a non-negative finite number (got ${simplifyTolerance})`);
+
+  updateAncestors(mesh);
+  const ax = Math.abs(mesh.scale.x), ay = Math.abs(mesh.scale.y), az = Math.abs(mesh.scale.z);
+  const maxS = Math.max(ax, ay, az);
+  if (maxS < 1e-12) throw new Error('bevelMesh: mesh has zero scale');
+  const uniformScale = Math.abs(ax - ay) <= 1e-5 * maxS && Math.abs(ay - az) <= 1e-5 * maxS;
+  const toFrame = uniformScale ? new THREE.Matrix4() : new THREE.Matrix4().makeScale(mesh.scale.x, mesh.scale.y, mesh.scale.z);
+  const localRadius = uniformScale ? radius / maxS : radius;
+
+  const live = new Set();
+  try {
+    const base = toManifold(mesh, toFrame, ['position'], [3], mesh.name || 'bevelMesh', false);
+    live.add(base.man);
+    const bb = base.man.boundingBox();
+    const S = Math.max(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2], 1e-9);
+    const effTol = simplifyTolerance > 0 ? Math.min(simplifyTolerance * S, 0.05 * localRadius) : 0;
+    const kernel = Manifold.sphere(localRadius, segments);
+    live.add(kernel);
+
+    const safeSimplify = man => {
+      if (!(effTol > 0)) return man;
+      let s = null;
+      try {
+        s = man.simplify(effTol);
+        if (s.status() === 'NoError' && s.numTri() > 0 && s.volume() > 0) {
+          live.delete(man); man.delete();
+          live.add(s);
+          return s;
+        }
+      } catch { /* keep unsimplified manifold */ }
+      if (s) s.delete();
+      return man;
+    };
+    const advance = (prev, next, phase) => {
+      live.add(next);
+      live.delete(prev); prev.delete();
+      if (next.status() !== 'NoError') throw new Error(`bevelMesh: ${phase} produced ${next.status()}`);
+      if (next.numTri() === 0 || next.volume() <= 0) {
+        throw new Error(`bevelMesh: radius ${radius} collapsed '${mesh.name || 'mesh'}' during ${phase}; radius must be smaller than half the thinnest wall thickness`);
+      }
+      return safeSimplify(next);
+    };
+
+    let cur = safeSimplify(base.man);
+    if (edges === 'convex' || edges === 'both') {
+      cur = advance(cur, cur.minkowskiDifference(kernel), 'convex erosion');
+      cur = advance(cur, cur.minkowskiSum(kernel), 'convex dilation');
+    }
+    if (edges === 'concave' || edges === 'both') {
+      cur = advance(cur, cur.minkowskiSum(kernel), 'concave dilation');
+      cur = advance(cur, cur.minkowskiDifference(kernel), 'concave erosion');
+    }
+
+    const gm = cur.getMesh();
+    if (!gm.triVerts.length) throw new Error(`bevelMesh: result mesh '${mesh.name || 'mesh'}' is empty`);
+    let geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(gm.vertProperties), 3));
+    const idx = Array.from(gm.triVerts);
+    if (signedVolumeOf(geo.attributes.position, idx) < 0) flipTriangleWinding(idx);
+    const vc = gm.vertProperties.length / 3;
+    geo.setIndex(vc > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
+    flipSliversInGeometry(geo);
+    if (creaseAngle > 0) geo = applyCreasedNormals(geo, creaseAngle);
+    else geo.computeVertexNormals();
+    if (uv !== false) projectBoxUV(geo, typeof uv === 'object' && uv !== null ? uv : {});
+
+    const outMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const out = makeBrush(mesh, geo, outMat);
+    out.name = mesh.name;
+    out.position.copy(mesh.position);
+    out.quaternion.copy(mesh.quaternion);
+    if (uniformScale) out.scale.copy(mesh.scale);
+    else out.scale.set(1, 1, 1);
+    out.updateMatrix();
+    return out;
+  } finally {
+    for (const m of live) m.delete();
+  }
+}
