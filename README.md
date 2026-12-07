@@ -224,7 +224,7 @@ scene.add(armL, armR);
 
 ## Source
 
-`extras.mjs` is exported unchanged (sha256 `aa20f595c99fc03da697c254ffb75f2088f1bf66666b9151347169b833d5ec88`) from the project it was written in; fixes happen there and are re-exported here.
+`extras.mjs` is exported unchanged (sha256 `5131d81a91d80cc56f2241c29f10381320dc3792a9ab46c2791047c88da3835a`) from the project it was written in; fixes happen there and are re-exported here.
 
 ## License
 

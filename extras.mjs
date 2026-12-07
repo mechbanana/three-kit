@@ -93,8 +93,8 @@ function toManifold(brush, toFrame, names, widths, label, useGroups = true) {
   const id0 = Manifold.reserveIDs(groups.length);
   const mesh = new ManifoldMesh({numProp, vertProperties: vp, triVerts: Uint32Array.from(tris), mergeFromVert: Uint32Array.from(from), mergeToVert: Uint32Array.from(to), runIndex: Uint32Array.from(runIndex), runOriginalID: Uint32Array.from(runGroup.map(gi => id0 + gi))});
   let man;
-  try { man = Manifold.ofMesh(mesh); } catch (e) { throw new Error(`ManifoldEvaluator: ${label} is not a closed manifold solid (${e.message || e}); a solid cut needs closed geometry such as a Box, Cylinder, Sphere or Extrude (or LoopSubdivision with {split: false}), not a plane or an open surface`); }
-  if (man.status() !== 'NoError') throw new Error(`ManifoldEvaluator: ${label} is not a closed manifold solid (${man.status()}); a solid cut needs closed geometry such as a Box, Cylinder, Sphere or Extrude (or LoopSubdivision with {split: false}), not a plane or an open surface`);
+  try { man = Manifold.ofMesh(mesh); } catch (e) { throw new Error(`ManifoldEvaluator: ${label} is not a closed manifold solid (${e.message || e}); a solid cut needs closed geometry such as a Box, Cylinder, Sphere or Extrude (or LoopSubdivision with {split: false}), not a plane or an open surface. This one is a ${g.type}; for a hose, seam or piping use SolidSweepGeometry.alongCurve(curve, {radius}), which is capped where TubeGeometry is open`); }
+  if (man.status() !== 'NoError') throw new Error(`ManifoldEvaluator: ${label} is not a closed manifold solid (${man.status()}); a solid cut needs closed geometry such as a Box, Cylinder, Sphere or Extrude (or LoopSubdivision with {split: false}), not a plane or an open surface. This one is a ${g.type}; for a hose, seam or piping use SolidSweepGeometry.alongCurve(curve, {radius}), which is capped where TubeGeometry is open`);
   return {man, names, widths, numProp, id0, groups};
 }
 
@@ -235,6 +235,73 @@ function countSliversManifold(man, S) {
     if (a2 < minA2 || (a2 > 0 && ml2 / a2 > 80)) sl++;
   }
   return sl;
+}
+
+// Meshes a boolean returned: closed by construction. checks.mjs reads the same registry and warns if one is not watertight (nothing is added to the object itself).
+const SOLIDS = (globalThis[Symbol.for('three-kit.solids')] ??= new WeakSet());
+
+// A boolean leaves needle triangles (two corners nearly on one point). Each edge shorter than tol x the part's size is collapsed, only where the surface stays manifold
+// (the two ends share no neighbour beyond the two faces on that edge) and no face turns over. Every corner keeps its own uv, normal and material group.
+function collapseShortEdges(rows, posAt, index, groups, tol) {
+  const at = (i, k) => rows[i][posAt + k], lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < rows.length; i++) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], at(i, k)); hi[k] = Math.max(hi[k], at(i, k)); }
+  const S = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], 1e-9), eps = tol * S;
+  const ids = new Map(), cls = [], members = [];
+  for (let i = 0; i < rows.length; i++) {
+    const key = `${at(i, 0)},${at(i, 1)},${at(i, 2)}`;   // exactly one point; points merely close are an edge for the collapse below
+    let c = ids.get(key);
+    if (c === undefined) { c = members.length; ids.set(key, c); members.push([]); }
+    cls[i] = c; members[c].push(i);
+  }
+  const n = index.length / 3, tri = Array.from({length: n}, (_, t) => [index[t * 3], index[t * 3 + 1], index[t * 3 + 2]]), alive = new Uint8Array(n).fill(1), around = members.map(() => new Set());
+  tri.forEach((v, t) => v.forEach(i => around[cls[i]].add(t)));
+  const first = c => members[c][0];
+  const length = (a, b) => Math.hypot(at(first(a), 0) - at(first(b), 0), at(first(a), 1) - at(first(b), 1), at(first(a), 2) - at(first(b), 2));
+  const cross = (a, b, c) => { const u = [0, 1, 2].map(k => at(b, k) - at(a, k)), w = [0, 1, 2].map(k => at(c, k) - at(a, k)); return [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]; };
+  const neighbours = c => { const out = new Set(); for (const t of around[c]) for (const i of tri[t]) if (cls[i] !== c) out.add(cls[i]); return out; };
+  const drop = t => { alive[t] = 0; for (const i of tri[t]) around[cls[i]].delete(t); };
+  const collapse = (a, b) => {   // b onto a
+    const shared = [...around[b]].filter(t => around[a].has(t));
+    if (shared.length !== 2) return false;
+    const apex = new Set(shared.flatMap(t => tri[t].map(i => cls[i]).filter(c => c !== a && c !== b))), na = neighbours(a), common = [...neighbours(b)].filter(c => na.has(c));
+    if (apex.size !== 2 || common.length !== 2 || !common.every(c => apex.has(c))) return false;
+    for (const t of around[b]) {
+      if (around[a].has(t)) continue;
+      const before = cross(...tri[t]), after = cross(...tri[t].map(i => (cls[i] === b ? first(a) : i)));
+      if (Math.hypot(...before) > eps * eps && before[0] * after[0] + before[1] * after[1] + before[2] * after[2] <= 0) return false;
+    }
+    shared.forEach(drop);
+    for (const i of members[b]) { for (let k = 0; k < 3; k++) rows[i][posAt + k] = at(first(a), k); cls[i] = a; members[a].push(i); }
+    for (const t of around[b]) around[a].add(t);
+    members[b] = []; around[b] = new Set();
+    return true;
+  };
+  let removed = 0;
+  for (let pass = 0; pass < 4; pass++) {
+    const before = removed;
+    for (let t = 0; t < n; t++) {
+      if (!alive[t]) continue;
+      const c = tri[t].map(i => cls[i]);
+      if (c[0] === c[1] || c[1] === c[2] || c[0] === c[2]) { drop(t); removed++; continue; }   // two corners on one point: it covers nothing, and by position it is no part of the surface
+      const L = [length(c[0], c[1]), length(c[1], c[2]), length(c[2], c[0])], k = L.indexOf(Math.min(...L));
+      if (L[k] < eps && (collapse(c[k], c[(k + 1) % 3]) || collapse(c[(k + 1) % 3], c[k]))) removed++;
+    }
+    if (removed === before) break;
+  }
+  if (!removed) return;
+  // rewrite rows, index and groups with only what survived
+  const map = new Map(), kept = [], outIndex = [], outGroups = [];
+  for (const g of groups) {
+    const start = outIndex.length;
+    for (let t = g.start / 3; t < (g.start + g.count) / 3; t++) {
+      if (!alive[t]) continue;
+      for (const i of tri[t]) { let j = map.get(i); if (j === undefined) { j = kept.length; map.set(i, j); kept.push(rows[i]); } outIndex.push(j); }
+    }
+    if (outIndex.length > start) outGroups.push({start, count: outIndex.length - start, materialIndex: g.materialIndex});
+  }
+  rows.length = 0; for (const r of kept) rows.push(r);
+  index.length = 0; for (const i of outIndex) index.push(i);
+  groups.length = 0; for (const g of outGroups) groups.push(g);
 }
 
 // If a boolean left position-coincident pinched seams (detected under checks.mjs's 3e-7 weld tolerance), re-import once through welded Manifold.ofMesh to split cleanly.
@@ -578,6 +645,10 @@ export class ManifoldEvaluator {
       out.material = out.material[0];
       out.geometry.clearGroups();
     }
+    if (!out.geometry.index?.count) {
+      const message = `fitAgainst left nothing of '${part.name || 'part'}': it lies wholly inside the targets, so it returns an empty mesh`;
+      if (globalThis.__kitNote) globalThis.__kitNote('empty-fit', message); else console.warn(`ManifoldEvaluator: ${message}`);
+    }
     out.name = part.name;
     out.position.copy(part.position);
     out.quaternion.copy(part.quaternion);
@@ -750,6 +821,7 @@ export class ManifoldEvaluator {
         index.push(id);
       }
     }
+    if (this.simplifyTolerance > 0 && index.length) collapseShortEdges(rows, posAt, index, groups, this.simplifyTolerance);
     const geometry = new THREE.BufferGeometry();
     let off = 0;
     names.forEach((nm, k) => {
@@ -769,6 +841,7 @@ export class ManifoldEvaluator {
     geometry.setIndex(rows.length > 65535 ? new THREE.Uint32BufferAttribute(index, 1) : new THREE.Uint16BufferAttribute(index, 1));
     if (this.useGroups) groups.forEach(gr => geometry.addGroup(gr.start, gr.count, gr.materialIndex));
     flipSliversInGeometry(geometry);
+    if (index.length) SOLIDS.add(geometry);
     target.geometry = geometry;
     target.material = this.useGroups ? (this.removeUnusedMaterials ? outMats : mats) : mats[0];
     target.disposeCacheData?.();
