@@ -86,7 +86,7 @@ Properties you can set on the evaluator: `attributes` (default `['position', 'uv
 | `style` | `'chamfer'` | `'chamfer'` or `'fillet'` |
 | `edges` | `'convex'` | which edges to soften: `'convex'`, `'concave'` or `'both'` |
 | `segments` | `4` (`8` for a fillet) | resolution of the rounding, an integer of at least 4 |
-| `creaseAngle` | `π/5` (`π/3` for a fillet) | normals crease angle, in radians |
+| `creaseAngle` | `0` | smooth-shade edges flatter than this, in radians; `0` is flat |
 | `simplifyTolerance` | `1e-4` | how far the cleanup pass may move vertices |
 | `uv` | `true` | generate box UVs; `false` keeps the mesh's own UVs |
 
@@ -118,7 +118,7 @@ A `THREE.BufferGeometry` for closed, watertight sweeps and lofts, with UVs that 
 | `capStart`, `capEnd` | `true` | close the ends |
 | `closeLoop` | `false` | join the end back to the start (a ring or torus-like shape) |
 | `symmetricAxis` | `null` | `'x'`, `'y'` or `'z'`: triangulate mirror-symmetrically across that plane, so the two halves match edge for edge |
-| `creaseAngle` | `0` | normals crease angle, in radians from `0` to `π` |
+| `creaseAngle` | `0` | smooth-shade edges flatter than this, in radians from `0` to `π`; `0` is flat |
 | `swapUv` | `false` | swap the U and V directions |
 
 ```js
@@ -154,7 +154,7 @@ If you already have rings of points, `new SolidSweepGeometry(sections, options)`
 |---|---|---|
 | `thickness` | `0.01` | shell thickness in geometry units; a negative value flips the side |
 | `options.offset` | `0` | `-1` to `1`: `0` centres the shell on the sheet, `1` puts all of it on the normal side, `-1` on the other |
-| `options.creaseAngle` | `0` | normals crease angle, in radians |
+| `options.creaseAngle` | `0` | smooth-shade edges flatter than this, in radians; `0` is flat |
 
 ```js
 import {solidifyGeometry} from 'three-kit/extras';
@@ -224,7 +224,7 @@ scene.add(armL, armR);
 
 ## Source
 
-`extras.mjs` is exported unchanged (sha256 `5131d81a91d80cc56f2241c29f10381320dc3792a9ab46c2791047c88da3835a`) from the project it was written in; fixes happen there and are re-exported here.
+`extras.mjs` is exported unchanged (sha256 `e58ba5089cc0e6f2bab410439814c99cfaef9184daca5508183f13e683767340`) from the project it was written in; fixes happen there and are re-exported here.
 
 ## License
 

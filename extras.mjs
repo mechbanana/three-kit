@@ -37,20 +37,16 @@ function updateAncestors(obj) {
 
 // One brush as a manifold-3d solid in the frame given by `toFrame` (a Matrix4), always emitting a uniform attribute layout matching `names`/`widths`.
 function toManifold(brush, toFrame, names, widths, label, useGroups = true) {
-  const g = brush.geometry, pos = g?.attributes?.position;
-  if (!pos) throw new Error(`ManifoldEvaluator: ${label} has no position attribute`);
-  let fallbackNormal = null;
-  if (names.includes('normal') && !g.attributes.normal) {
-    const cg = g.clone();
-    cg.computeVertexNormals();
-    fallbackNormal = cg.attributes.normal;
-  }
+  let g = brush.geometry;
+  if (!g?.attributes?.position) throw new Error(`ManifoldEvaluator: ${label} has no position attribute`);
+  if (names.includes('normal') && !g.attributes.normal) g = applyCreasedNormals(g, 0);
+  const pos = g.attributes.position;
   const n = pos.count, m = toFrame, nm = new THREE.Matrix3().getNormalMatrix(m), det = m.determinant();
   const numProp = widths.reduce((a, b) => a + b, 0), vp = new Float32Array(n * numProp), v = new THREE.Vector3();
   for (let i = 0; i < n; i++) {
     let o = i * numProp;
     for (let k = 0; k < names.length; k++) {
-      const nmKey = names[k], w = widths[k], a = nmKey === 'normal' ? (g.attributes.normal || fallbackNormal) : g.attributes[nmKey];
+      const nmKey = names[k], w = widths[k], a = g.attributes[nmKey];
       if (nmKey === 'position') { v.fromBufferAttribute(pos, i).applyMatrix4(m); vp[o++] = v.x; vp[o++] = v.y; vp[o++] = v.z; }
       else if (nmKey === 'normal') { if (a) { v.fromBufferAttribute(a, i).applyMatrix3(nm).normalize(); vp[o++] = v.x; vp[o++] = v.y; vp[o++] = v.z; } else { vp[o++] = 0; vp[o++] = 1; vp[o++] = 0; } }
       else if (nmKey === 'tangent') {
@@ -134,15 +130,11 @@ function validateCreaseAngle(creaseAngle, caller = 'creaseAngle') {
 
 function applyCreasedNormals(geometry, creaseAngle) {
   validateCreaseAngle(creaseAngle, 'applyCreasedNormals');
-  if (!(creaseAngle > 0)) {
-    geometry.computeVertexNormals();
-    return geometry;
-  }
   const pos = geometry.attributes.position;
   if (!pos || pos.count === 0) return geometry;
   const idx = geometry.index?.array;
   const nTri = (idx ? idx.length : pos.count) / 3;
-  const cosThr = Math.cos(creaseAngle);
+  const cosThr = creaseAngle > 0 ? Math.cos(creaseAngle) : 1 - 1e-6; // 0: only coplanar faces share a normal
   geometry.computeBoundingBox();
   const sz = geometry.boundingBox.getSize(new THREE.Vector3());
   const S = Math.max(sz.x, sz.y, sz.z, 1e-9);
@@ -192,7 +184,9 @@ function applyCreasedNormals(geometry, creaseAngle) {
         const x2 = triN[t2 * 3], y2 = triN[t2 * 3 + 1], z2 = triN[t2 * 3 + 2];
         if (nx * x2 + ny * y2 + nz * z2 >= cosThr) { sx += x2; sy += y2; sz0 += z2; }
       }
-      const sl = Math.hypot(sx, sy, sz0) || 1;
+      if (!Math.hypot(sx, sy, sz0)) for (const t2 of list) { sx += triN[t2 * 3]; sy += triN[t2 * 3 + 1]; sz0 += triN[t2 * 3 + 2]; } // zero-area face
+      if (!Math.hypot(sx, sy, sz0)) sy = 1;
+      const sl = Math.hypot(sx, sy, sz0);
       const fx = sx / sl, fy = sy / sl, fz = sz0 / sl;
       const ck = `${vi}|${Math.round(fx * 1e5)},${Math.round(fy * 1e5)},${Math.round(fz * 1e5)}`;
       let id = cornerMap.get(ck);
@@ -1010,24 +1004,7 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
     }
     const vertCount = positions.length / 3;
     this.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(indices, 1) : new THREE.Uint16BufferAttribute(indices, 1));
-    this.computeVertexNormals();
-    // Weld shading across UV seam columns (and loop start/end when closeLoop) without breaking UVs.
-    const nrmAttr = this.attributes.normal;
-    const avgPair = (a0, b0) => {
-      const ax = nrmAttr.getX(a0) + nrmAttr.getX(b0);
-      const ay = nrmAttr.getY(a0) + nrmAttr.getY(b0);
-      const az = nrmAttr.getZ(a0) + nrmAttr.getZ(b0);
-      const l = Math.hypot(ax, ay, az) || 1;
-      nrmAttr.setXYZ(a0, ax / l, ay / l, az / l);
-      nrmAttr.setXYZ(b0, ax / l, ay / l, az / l);
-    };
-    for (let i = 0; i < R; i++) avgPair(i * cols, i * cols + M);
-    if (closeLoop) {
-      for (let j = 0; j < cols; j++) avgPair(j, (R - 1) * cols + j);
-    }
-    nrmAttr.needsUpdate = true;
-
-    if (creaseAngle > 0 && wallTriEnd > 0) {
+    if (wallTriEnd > 0) {
       const creased = applyCreasedNormals(this, creaseAngle);
       for (const k of Object.keys(this.attributes)) this.deleteAttribute(k);
       for (const [k, v] of Object.entries(creased.attributes)) this.setAttribute(k, v);
@@ -1278,8 +1255,7 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   if (signedVolumeOf(res.attributes.position, outIdx) < 0) flipTriangleWinding(outIdx);
   const vertCount = outPos.length / 3;
   res.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
-  if (creaseAngle > 0) res = applyCreasedNormals(res, creaseAngle);
-  else res.computeVertexNormals();
+  res = applyCreasedNormals(res, creaseAngle);
   return res;
 }
 
@@ -1471,7 +1447,7 @@ export function bevelMesh(mesh, radius, options = {}) {
     style = 'chamfer',
     edges = 'convex',
     segments = style === 'fillet' ? 8 : 4,
-    creaseAngle = style === 'fillet' ? Math.PI / 3 : Math.PI / 5,
+    creaseAngle = 0,
     simplifyTolerance = 1e-4,
     uv = true,
   } = options;
@@ -1544,8 +1520,7 @@ export function bevelMesh(mesh, radius, options = {}) {
     const vc = gm.vertProperties.length / 3;
     geo.setIndex(vc > 65535 ? new THREE.Uint32BufferAttribute(idx, 1) : new THREE.Uint16BufferAttribute(idx, 1));
     flipSliversInGeometry(geo);
-    if (creaseAngle > 0) geo = applyCreasedNormals(geo, creaseAngle);
-    else geo.computeVertexNormals();
+    geo = applyCreasedNormals(geo, creaseAngle);
     if (uv !== false) projectBoxUV(geo, typeof uv === 'object' && uv !== null ? uv : {});
 
     const outMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
