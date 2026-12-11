@@ -39,6 +39,9 @@ Import from the one subpath, `three-kit/extras`. It is an ES module only. Import
 | [`projectBoxUV`](#projectboxuv) | give a solid clean box-projected UVs |
 | [`symmetrizeMesh`](#symmetrizemesh) | mirror one half of a mesh into a closed symmetric solid |
 | [`mirrorSubtree`](#mirrorsubtree) | mirror a whole hierarchy and swap its `_L` and `_R` names |
+| `surfaceMaps(sample, {tile, size, name})` | make `MeshStandardMaterial` colour, roughness-metalness and normal maps from one function of `(u, v)` |
+| `tileNoise(u, v, cells, {seed, octaves})` | noise that wraps with the tile, so there is no seam |
+| `mergeByMaterial(root, {keep})` | join a model into one mesh per material, keeping the nodes that must stay apart |
 
 Booleans and bevels work on closed solids and return closed solids. All results are in world space.
 
@@ -105,13 +108,13 @@ scene.add(part);
 
 A `THREE.BufferGeometry` for closed, watertight sweeps and lofts, with UVs that run around and along the shape. three.js has the open `TubeGeometry` and the constant-section `ExtrudeGeometry`; this fills the gap between them.
 
-`SolidSweepGeometry.alongCurve(curve, options)` sweeps a profile along any `THREE.Curve`, keeping the profile from twisting (rotation-minimising frames).
+`SolidSweepGeometry.alongCurve(curve, options)` carries a profile along a 2D or 3D `THREE.Curve` using rotation-minimising frames. A 2D path lies in the XY plane. A closed profile can repeat its first point, as in `shape.getPoints(24)`.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `steps` | `16` | samples along the curve |
 | `radialSegments` | `12` | points around the default round profile |
-| `radius` | `0.05` | radius of the default round profile |
+| `radius` | `0.05` | a radius, a pair of ellipse radii, or a function of the distance fraction `t` returning either |
 | `profile` | round | a custom cross-section: an array of `[x, y]` or `{x, y}` points |
 | `twist` | `0` | total rotation over the whole curve, in radians (or a function `t => radians`, with `t` from 0 to 1) |
 | `up` | automatic | a `Vector3` (or `[x, y, z]`) that sets the starting orientation of the profile |
@@ -128,12 +131,16 @@ const curve = new THREE.CatmullRomCurve3([
   new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.5, 0.5, 0), new THREE.Vector3(1, 0, 0.3),
 ]);
 
-const hose = new THREE.Mesh(SolidSweepGeometry.alongCurve(curve, {radius: 0.03}), material);
+const hose = new THREE.Mesh(SolidSweepGeometry.alongCurve(curve, {
+  radius: t => 0.04 - 0.02 * t, steps: 48, radialSegments: 24, creaseAngle: Math.PI / 4
+}), material);
 const bar = new THREE.Mesh(SolidSweepGeometry.alongCurve(curve, {profile: [[-0.04, -0.02], [0.04, -0.02], [0.04, 0.02], [-0.04, 0.02]]}), material);
 scene.add(hose, bar);
 ```
 
-`SolidSweepGeometry.fromStations(stations, options)` lofts a body from cross-sections stacked along `y`, such as a fuselage, hull or bottle. Give at least two stations. Each is `{y, rx, rz}` (half-widths on x and z), or `rzF` and `rzB` for different front and back depth, with optional `n` (the superellipse exponent: higher is boxier), `cx`, `cz` (centre offsets) and `rot`. Options are `radialSegments` (`16`), `capStart`, `capEnd`, `symmetricAxis` (`'auto'`, which means `'x'` unless a station has a `cx` offset) and `creaseAngle`.
+Increase `steps` for tight bends and `radialSegments` for round silhouettes. Smooth normals use corner angles to keep highlights even across triangulated quads. Keep the tube radius smaller than the radius of each bend. A tube can still intersect itself along a winding path.
+
+`SolidSweepGeometry.fromStations(stations, options)` lofts cross-sections stacked along `y`. Give at least two stations with `y` and `rx`. Use `rz` for depth or `rzF` and `rzB` for separate front and back depths. The optional `n` sets the superellipse exponent. Higher values give boxier sections. `rot` turns the actual section in radians about the Y axis through its centre (`cx`, `cz`). Options include `radialSegments` (`16`), `capStart`, `capEnd`, `swapUv`, `symmetricAxis` and `creaseAngle`. Automatic X symmetry applies when all stations have zero X offset and zero rotation.
 
 ```js
 const bottle = new THREE.Mesh(SolidSweepGeometry.fromStations([
@@ -148,12 +155,14 @@ If you already have rings of points, `new SolidSweepGeometry(sections, options)`
 
 ## solidifyGeometry
 
-`solidifyGeometry(geometry, thickness, options)` thickens an open surface into a closed shell and stitches the rims. It returns a new `BufferGeometry`.
+`solidifyGeometry(geometry, thickness, options)` gives an open surface a wall and stitches its rims. With `region` it also makes fitted plates and trim from an existing surface. It returns a new `BufferGeometry`.
 
 | Argument | Default | Meaning |
 |---|---|---|
 | `thickness` | `0.01` | shell thickness in geometry units; a negative value flips the side |
-| `options.offset` | `0` | `-1` to `1`: `0` centres the shell on the sheet, `1` puts all of it on the normal side, `-1` on the other |
+| `options.region` | none | local `THREE.Box3` or closed `BufferGeometry` that cuts the outline of the layer |
+| `options.baseOffset` | `0` | distance from the original surface in geometry units. Use the combined thickness of the layers beneath this one |
+| `options.offset` | `1` with a region, otherwise `0` | `0` centres the shell on the sheet, `1` puts it on the normal side, `-1` on the other |
 | `options.creaseAngle` | `0` | smooth-shade edges flatter than this, in radians; `0` is flat |
 
 ```js
@@ -162,6 +171,31 @@ import {solidifyGeometry} from 'three-kit/extras';
 const cape = new THREE.Mesh(solidifyGeometry(new THREE.PlaneGeometry(1, 1.5, 8, 12), 0.02), material);
 scene.add(cape);
 ```
+
+### Fitted armor and trim
+
+Use the same geometry for the body, the plate and the stripe. The kit offsets the complete surface first and then cuts each outline. The plate inherits the body's curvature and the stripe starts on the outer face of the plate.
+
+```js
+import * as THREE from 'three';
+import {solidifyGeometry} from 'three-kit/extras';
+
+const body = new THREE.Mesh(new THREE.SphereGeometry(0.5, 64, 40), material);
+const plateThickness = 0.025;
+function band(height, thickness, baseOffset, color) {
+  const region = new THREE.BoxGeometry(1.5, height, 1.5).rotateZ(-0.15);
+  const geometry = solidifyGeometry(body.geometry, thickness, {
+    region, baseOffset, creaseAngle: Math.PI / 4
+  });
+  body.add(new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({color})));
+}
+
+band(0.32, plateThickness, 0, 0x148e91);
+band(0.05, 0.006, plateThickness, 0xffb24a);
+scene.add(body);
+```
+
+Shape the region in the body's local coordinates. Extend it through the full wall. For a front panel, stop the region before the back of the body. Keep the stripe inside the plate's outline. Use thin layers relative to the tightest bend. Deep offsets at folds can intersect themselves. Regenerate the pieces if you edit the source geometry.
 
 ## projectBoxUV
 
@@ -216,6 +250,26 @@ const armR = mirrorSubtree(armL);   // named 'arm_R', at x = -0.4
 scene.add(armL, armR);
 ```
 
+## Procedural surfaces
+
+`surfaceMaps(sample, options)` calls the sampler once per texel, at the centre of the pixel. Return the same fields at every point. Choose any combination of `color`, `roughness`, `metalness` and `height`. Heights and the physical tile size use the same units. Both `size` and `tile` accept a number or a pair. Use `tileNoise` for repeatable noise that wraps at tile edges.
+
+```js
+import {surfaceMaps, tileNoise} from 'three-kit/extras';
+
+const paint = new THREE.MeshStandardMaterial({
+  color: 0x2d7878,
+  ...surfaceMaps((u, v) => {
+    const grain = tileNoise(u, v, 32, {seed: 7, octaves: 3});
+    return {roughness: 0.3 + 0.2 * grain, height: 0.0001 * grain};
+  }, {size: 512, tile: 0.25})
+});
+```
+
+## Merging static parts
+
+`mergeByMaterial(root, {keep: ['door', 'socket_*']})` changes and returns the supplied hierarchy. It joins compatible static meshes by material and honours draw ranges, layers, shadows and render order. It preserves animation targets and their local coordinate systems, tagged nodes, hidden nodes, collision proxies and named exceptions. Geometry inside a kept group can still merge. Attach any animation clips to the hierarchy before merging, or use `keep` for parts animated externally.
+
 ## Compatibility
 
 - three.js `~0.187.0`. Minor releases of three.js can break the API, so the peer range is tight.
@@ -224,7 +278,7 @@ scene.add(armL, armR);
 
 ## Source
 
-`extras.mjs` is exported unchanged (sha256 `e58ba5089cc0e6f2bab410439814c99cfaef9184daca5508183f13e683767340`) from the project it was written in; fixes happen there and are re-exported here.
+`extras.mjs` is exported unchanged (sha256 `b37c0354cdb3c1abc8d951f5b808883095fdb67be99ef070ee0173ba666f2f07`) from the project it was written in; fixes happen there and are re-exported here.
 
 ## License
 

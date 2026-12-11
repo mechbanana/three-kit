@@ -1,7 +1,7 @@
 {
   "name": "three-kit",
   "version": "0.1.0",
-  "description": "Watertight booleans, post-boolean 3D bevel/fillet, closed curve sweeps, shell solidify, box UV projection, and symmetry helpers, for three.js",
+  "description": "Watertight booleans, post-boolean 3D bevel/fillet, closed curve sweeps, shell solidify, box UV projection, symmetry helpers, tileable surface maps and a delivery join, for three.js",
   "type": "module",
   "license": "MIT",
   "exports": {
@@ -17,7 +17,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test"
   },
   "peerDependencies": {
     "three": "~0.187.0"
@@ -29,6 +29,6 @@
     "three": "0.187.0"
   },
   "threeKit": {
-    "runtimeSha256": "e58ba5089cc0e6f2bab410439814c99cfaef9184daca5508183f13e683767340"
+    "runtimeSha256": "b37c0354cdb3c1abc8d951f5b808883095fdb67be99ef070ee0173ba666f2f07"
   }
 }

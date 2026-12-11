@@ -3,6 +3,7 @@
 // evaluateHierarchy(root, target), the same attributes, useGroups, consolidateGroups and removeUnusedMaterials fields) and returns a watertight, indexed mesh.
 // The gap it fills: three-bvh-csg splits triangles itself and does not promise a watertight (closed, manifold) result on coplanar or touching input; manifold-3d does.
 import * as THREE from 'three';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import Module from 'manifold-3d';
 
 const wasm = await Module();
@@ -128,6 +129,23 @@ function validateCreaseAngle(creaseAngle, caller = 'creaseAngle') {
   }
 }
 
+// Copy stored components, not decoded colours/weights, when UVs or normals split a vertex.
+function remapAttribute(attr, order) {
+  const {array, itemSize, normalized} = attr;
+  const stride = attr.isInterleavedBufferAttribute ? attr.data.stride : itemSize;
+  const offset = attr.isInterleavedBufferAttribute ? attr.offset : 0;
+  const values = new array.constructor(order.length * itemSize);
+  for (let i = 0; i < order.length; i++) {
+    const start = order[i] * stride + offset;
+    for (let j = 0; j < itemSize; j++) values[i * itemSize + j] = array[start + j];
+  }
+  const Attribute = attr.isFloat16BufferAttribute ? THREE.Float16BufferAttribute : THREE.BufferAttribute;
+  const out = new Attribute(values, itemSize, normalized);
+  out.name = attr.name;
+  if (attr.gpuType !== undefined) out.gpuType = attr.gpuType;
+  return out;
+}
+
 function applyCreasedNormals(geometry, creaseAngle) {
   validateCreaseAngle(creaseAngle, 'applyCreasedNormals');
   const pos = geometry.attributes.position;
@@ -146,6 +164,8 @@ function applyCreasedNormals(geometry, creaseAngle) {
     qKey[i] = k;
   }
   const triN = new Float32Array(nTri * 3);
+  // Weight a smooth face by its corner angle. A quad's diagonal must not give its two corners twice the influence.
+  const angles = creaseAngle > 0 ? new Float32Array(nTri * 3) : null;
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), fn = new THREE.Vector3();
   for (let t = 0; t < nTri; t++) {
@@ -155,24 +175,24 @@ function applyCreasedNormals(geometry, creaseAngle) {
     a.fromBufferAttribute(pos, i0); b.fromBufferAttribute(pos, i1); c.fromBufferAttribute(pos, i2);
     fn.crossVectors(e1.subVectors(b, a), e2.subVectors(c, a));
     const len = fn.length();
+    if (angles) {
+      const dot = e1.dot(e2);
+      angles[t * 3] = Math.atan2(len, dot);
+      angles[t * 3 + 1] = Math.atan2(len, e1.lengthSq() - dot);
+      angles[t * 3 + 2] = Math.atan2(len, e2.lengthSq() - dot);
+    }
     if (len > 0) fn.divideScalar(len);
     triN[t * 3] = fn.x; triN[t * 3 + 1] = fn.y; triN[t * 3 + 2] = fn.z;
+    let corner = t * 3;
     for (const vi of [i0, i1, i2]) {
       const k = qKey[vi];
       let arr = byPos.get(k);
       if (!arr) { arr = []; byPos.set(k, arr); }
-      arr.push(t);
+      arr.push(corner++);
     }
   }
   const attrNames = Object.keys(geometry.attributes).filter(k => k !== 'normal');
-  const outBuf = Object.fromEntries(attrNames.map(k => [k, []]));
-  const outNorm = [], outIdx = [], cornerMap = new Map();
-  const copyAttrs = (vi) => {
-    for (const k of attrNames) {
-      const attr = geometry.attributes[k], w = attr.itemSize, dst = outBuf[k];
-      for (let d = 0; d < w; d++) dst.push(attr.getComponent(vi, d));
-    }
-  };
+  const order = [], outNorm = [], outIdx = [], cornerMap = new Map();
   for (let t = 0; t < nTri; t++) {
     const nx = triN[t * 3], ny = triN[t * 3 + 1], nz = triN[t * 3 + 2];
     for (let c0 = 0; c0 < 3; c0++) {
@@ -180,11 +200,17 @@ function applyCreasedNormals(geometry, creaseAngle) {
       const list = byPos.get(qKey[vi]);
       let sx = 0, sy = 0, sz0 = 0;
       for (let m = 0; m < list.length; m++) {
-        const t2 = list[m];
-        const x2 = triN[t2 * 3], y2 = triN[t2 * 3 + 1], z2 = triN[t2 * 3 + 2];
-        if (nx * x2 + ny * y2 + nz * z2 >= cosThr) { sx += x2; sy += y2; sz0 += z2; }
+        const corner = list[m], offset = corner - corner % 3;
+        const x2 = triN[offset], y2 = triN[offset + 1], z2 = triN[offset + 2];
+        if (nx * x2 + ny * y2 + nz * z2 >= cosThr) {
+          const w = angles ? angles[corner] : 1;
+          sx += x2 * w; sy += y2 * w; sz0 += z2 * w;
+        }
       }
-      if (!Math.hypot(sx, sy, sz0)) for (const t2 of list) { sx += triN[t2 * 3]; sy += triN[t2 * 3 + 1]; sz0 += triN[t2 * 3 + 2]; } // zero-area face
+      if (!Math.hypot(sx, sy, sz0)) for (const corner of list) { // zero-area face
+        const offset = corner - corner % 3;
+        sx += triN[offset]; sy += triN[offset + 1]; sz0 += triN[offset + 2];
+      }
       if (!Math.hypot(sx, sy, sz0)) sy = 1;
       const sl = Math.hypot(sx, sy, sz0);
       const fx = sx / sl, fy = sy / sl, fz = sz0 / sl;
@@ -193,17 +219,14 @@ function applyCreasedNormals(geometry, creaseAngle) {
       if (id === undefined) {
         id = outNorm.length / 3;
         cornerMap.set(ck, id);
-        copyAttrs(vi);
+        order.push(vi);
         outNorm.push(fx, fy, fz);
       }
       outIdx.push(id);
     }
   }
   const out = new THREE.BufferGeometry();
-  for (const k of attrNames) {
-    const attr = geometry.attributes[k], Ctor = attr.array.constructor;
-    out.setAttribute(k, new THREE.BufferAttribute(new Ctor(outBuf[k]), attr.itemSize, attr.normalized));
-  }
+  for (const k of attrNames) out.setAttribute(k, remapAttribute(geometry.attributes[k], order));
   out.setAttribute('normal', new THREE.Float32BufferAttribute(outNorm, 3));
   const vertCount = outNorm.length / 3;
   out.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
@@ -1026,13 +1049,25 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
       swapUv = false,
       symmetricAxis = null,
       creaseAngle = 0,
+      ...ignored
     } = options;
+    // a warning, not a throw: models already built pass TubeGeometry's name and must still build the same
+    for (const k of Object.keys(ignored)) {
+      const message = `SolidSweepGeometry.alongCurve ignores '${k}': segments along the curve are 'steps' (default 16), around it 'radialSegments'`;
+      if (globalThis.__kitNote) globalThis.__kitNote('ignored-option', message); else console.warn(message);
+    }
     validateCreaseAngle(creaseAngle, 'SolidSweepGeometry.alongCurve');
+    if (!Number.isInteger(steps) || steps < (closeLoop ? 3 : 1)) throw new Error('SolidSweepGeometry.alongCurve: use at least one step, or three for a loop.');
+    if (!Array.isArray(profile) && (!Number.isInteger(radialSegments) || radialSegments < 3)) throw new Error('SolidSweepGeometry.alongCurve: radialSegments must be an integer >= 3.');
+    // Shape.getPoints() often repeats the first point. The wall already has its own UV seam.
+    const outline = Array.isArray(profile) ? profile.map(p => new THREE.Vector2(p.x ?? p[0], p.y ?? p[1])) : null;
+    if (outline?.length > 1 && outline[0].distanceTo(outline.at(-1)) <= 1e-12) outline.pop();
+    const as3D = p => p.isVector2 ? new THREE.Vector3(p.x, p.y, 0) : p;
     const pts = [], tan = [];
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
-      pts.push(curve.getPointAt(t));
-      tan.push(curve.getTangentAt(t).normalize());
+      pts.push(as3D(curve.getPointAt(t)));
+      tan.push(as3D(curve.getTangentAt(t)).normalize());
     }
     const N = new Array(steps + 1), B = new Array(steps + 1);
     let n0;
@@ -1073,10 +1108,9 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
       const t = i / steps, c = pts[i], ni = N[i], bi = B[i];
       const tw = typeof twist === 'function' ? twist(t) : twist * t;
       const ring = [];
-      if (Array.isArray(profile)) {
-        for (let j = 0; j < profile.length; j++) {
-          const pr = profile[j], px = pr.x ?? pr[0], py = pr.y ?? pr[1];
-          const ca = Math.cos(tw), sa = Math.sin(tw);
+      if (outline) {
+        const ca = Math.cos(tw), sa = Math.sin(tw);
+        for (const {x: px, y: py} of outline) {
           const lx = px * ca - py * sa, ly = px * sa + py * ca;
           ring.push(new THREE.Vector3().copy(c).addScaledVector(ni, lx).addScaledVector(bi, ly));
         }
@@ -1089,7 +1123,7 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
           let lx, ly;
           if (typeof profile === 'function') {
             const out = profile(t, a);
-            lx = out[0]; ly = out[1];
+            lx = out.x ?? out[0]; ly = out.y ?? out[1];
           } else {
             lx = Math.cos(a) * rx; ly = Math.sin(a) * rz;
           }
@@ -1131,17 +1165,18 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
       if (!Number.isFinite(cx) || !Number.isFinite(cz)) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite cx/cz (got ${cx}, ${cz})`);
       if (!Number.isFinite(rot)) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite rot (got ${rot})`);
       if (!Number.isFinite(nExp) || nExp <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite n (got ${nExp})`);
-      const p = 2 / nExp;
+      const p = 2 / nExp, cos = Math.cos(rot), sin = Math.sin(rot);
       const ring = [];
       for (let j = 0; j < radialSegments; j++) {
-        const a = (j / radialSegments) * Math.PI * 2 + rot;
+        const a = (j / radialSegments) * Math.PI * 2;
         const ca = Math.cos(a), sa = Math.sin(a);
         const rz = ca >= 0 ? rzF : rzB;
-        ring.push(new THREE.Vector3(cx + rx * spow(sa, p), st.y, cz + rz * spow(ca, p)));
+        const x = rx * spow(sa, p), z = rz * spow(ca, p);
+        ring.push(new THREE.Vector3(cx + cos * x + sin * z, st.y, cz + cos * z - sin * x));
       }
       return ring;
     });
-    const sym = symmetricAxis === 'auto' ? (stations.every(s => !s.cx) ? 'x' : null) : symmetricAxis;
+    const sym = symmetricAxis === 'auto' ? (stations.every(s => !s.cx && !s.rot) ? 'x' : null) : symmetricAxis;
     return new SolidSweepGeometry(sections, {capStart, capEnd, closeLoop: false, swapUv, symmetricAxis: sym, creaseAngle});
   }
 }
@@ -1150,12 +1185,14 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   const pos = geometry?.attributes?.position;
   if (!pos || pos.count === 0) throw new Error('solidifyGeometry: geometry has no position attribute');
   if (!Number.isFinite(thickness) || thickness === 0) throw new Error('solidifyGeometry: thickness must be a non-zero finite number');
-  const {offset = 0, creaseAngle = 0} = options;
+  const {region = null, baseOffset = 0, offset = region ? 1 : 0, creaseAngle = 0} = options;
   validateCreaseAngle(creaseAngle, 'solidifyGeometry');
+  if (!Number.isFinite(baseOffset) || !Number.isFinite(offset)) throw new Error('solidifyGeometry: baseOffset and offset must be finite.');
+  if (region !== null && !region?.isBufferGeometry && !region?.isBox3) throw new Error('solidifyGeometry: region must be a local Box3 or closed BufferGeometry.');
   const effOff = thickness < 0 ? -offset : offset;
   const tAbs = Math.abs(thickness);
-  const dOuter = tAbs * (0.5 + 0.5 * effOff);
-  const dInner = -tAbs * (0.5 - 0.5 * effOff);
+  const dOuter = baseOffset + tAbs * (0.5 + 0.5 * effOff);
+  const dInner = baseOffset - tAbs * (0.5 - 0.5 * effOff);
 
   const n = pos.count, idx = geometry.index?.array, nTri = (idx ? idx.length : n) / 3;
   geometry.computeBoundingBox();
@@ -1171,6 +1208,7 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   }
   const nU = uniquePos.length / 3;
   const vNorm = new Float64Array(nU * 3);
+  const incident = region ? Array.from({length: nU}, () => []) : null;
   const pA = new THREE.Vector3(), pB = new THREE.Vector3(), pC = new THREE.Vector3();
   const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), e3 = new THREE.Vector3(), fn = new THREE.Vector3();
   const halfEdges = new Map();
@@ -1193,7 +1231,9 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
       const wA = ang(e1.subVectors(pB, pA), e2.subVectors(pC, pA));
       const wB = ang(e1.subVectors(pC, pB), e3.subVectors(pA, pB));
       const wC = Math.max(0, Math.PI - wA - wB);
+      const face = incident && fn.clone();
       for (const [r, w] of [[ra, wA], [rb, wB], [rc, wC]]) {
+        if (incident) incident[r].push(face);
         vNorm[r * 3] += fn.x * w; vNorm[r * 3 + 1] += fn.y * w; vNorm[r * 3 + 2] += fn.z * w;
       }
     }
@@ -1206,6 +1246,19 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
     const l = Math.hypot(vNorm[r * 3], vNorm[r * 3 + 1], vNorm[r * 3 + 2]);
     if (l > 1e-12) { vNorm[r * 3] /= l; vNorm[r * 3 + 1] /= l; vNorm[r * 3 + 2] /= l; }
     else { vNorm[r * 3] = 0; vNorm[r * 3 + 1] = 1; vNorm[r * 3 + 2] = 0; }
+    if (incident && incident[r].length) {
+      // Fit the displacement to the neighbouring offset planes. A unit bisector
+      // alone makes a band on a capped cylinder about 30% too thin.
+      const direction = e1.fromArray(vNorm, r * 3), faces = incident[r];
+      for (let pass = 0; pass < 12; pass++) {
+        const correction = e2.set(0, 0, 0);
+        for (const n of faces) correction.addScaledVector(n, 1 - direction.dot(n));
+        correction.divideScalar(faces.length);
+        direction.add(correction);
+        if (correction.lengthSq() < 1e-14) break;
+      }
+      direction.clampLength(0, 2).toArray(vNorm, r * 3);
+    }
   }
 
   const uvAttr = geometry.attributes.uv;
@@ -1256,7 +1309,22 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   const vertCount = outPos.length / 3;
   res.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
   res = applyCreasedNormals(res, creaseAngle);
-  return res;
+  if (!region) return res;
+
+  // Cut AFTER offsetting the complete surface. Adjacent layers then use the very same
+  // points and normals along their shared skin, even when their outlines differ.
+  let mask = region;
+  if (region.isBox3) {
+    const size = region.getSize(new THREE.Vector3()), center = region.getCenter(new THREE.Vector3());
+    if (!size.toArray().every(v => v > 0 && Number.isFinite(v))) throw new Error('solidifyGeometry: region must have positive finite dimensions.');
+    mask = new THREE.BoxGeometry(size.x, size.y, size.z).translate(center.x, center.y, center.z);
+  }
+  const ev = new ManifoldEvaluator();
+  ev.useGroups = false;
+  ev.simplifyTolerance = 0;
+  const layer = ev.intersect(new THREE.Mesh(res), new THREE.Mesh(mask)).geometry;
+  if (!layer.index.count) throw new Error('solidifyGeometry: region misses the layer. Extend it through the surface in local coordinates.');
+  return layer;
 }
 
 export function projectBoxUV(geometry, options = {}) {
@@ -1276,8 +1344,7 @@ export function projectBoxUV(geometry, options = {}) {
   const nTri = (idx ? idx.length : pos.count) / 3;
   const groups = geometry.groups?.length ? geometry.groups.map(g => ({...g})) : [{start: 0, count: nTri * 3, materialIndex: 0}];
   const attrNames = Object.keys(geometry.attributes).filter(k => k !== 'uv');
-  const outBuf = Object.fromEntries(attrNames.map(k => [k, []]));
-  const outUv = [], outIdx = [], newGroups = [], cornerMap = new Map();
+  const order = [], outUv = [], outIdx = [], newGroups = [], cornerMap = new Map();
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   const e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), fn = new THREE.Vector3();
 
@@ -1295,13 +1362,6 @@ export function projectBoxUV(geometry, options = {}) {
     if (plane === 1) return [pz, py];
     return [px, py];
   };
-  const copyAttrs = vi => {
-    for (const k of attrNames) {
-      const attr = geometry.attributes[k], w = attr.itemSize, dst = outBuf[k];
-      for (let d = 0; d < w; d++) dst.push(attr.getComponent(vi, d));
-    }
-  };
-
   for (const gr of groups) {
     const t0 = Math.floor(gr.start / 3), tEnd = Math.min(nTri, Math.floor((gr.start + Math.min(gr.count, nTri * 3 - gr.start)) / 3));
     const gStart = outIdx.length;
@@ -1319,7 +1379,7 @@ export function projectBoxUV(geometry, options = {}) {
         if (id === undefined) {
           id = outUv.length / 2;
           cornerMap.set(ck, id);
-          copyAttrs(vi);
+          order.push(vi);
           outUv.push(u, v);
         }
         outIdx.push(id);
@@ -1329,9 +1389,9 @@ export function projectBoxUV(geometry, options = {}) {
     if (count > 0 && geometry.groups?.length) newGroups.push({start: gStart, count, materialIndex: gr.materialIndex});
   }
 
-  for (const k of attrNames) {
-    const attr = geometry.attributes[k], Ctor = attr.array.constructor;
-    geometry.setAttribute(k, new THREE.BufferAttribute(new Ctor(outBuf[k]), attr.itemSize, attr.normalized));
+  for (const k of attrNames) geometry.setAttribute(k, remapAttribute(geometry.attributes[k], order));
+  for (const [k, targets] of Object.entries(geometry.morphAttributes)) {
+    geometry.morphAttributes[k] = targets.map(attr => remapAttribute(attr, order));
   }
   const vertCount = outUv.length / 2;
   geometry.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
@@ -1424,10 +1484,11 @@ export function mirrorSubtree(object, options = {}) {
   const {axis = 'x', pairs = ['_L', '_R']} = options;
   if (!['x', 'y', 'z'].includes(axis)) throw new Error(`mirrorSubtree: axis must be 'x', 'y', or 'z' (got '${axis}')`);
   const cloned = object.clone(true);
-  object.updateMatrix();
+  if (cloned.matrixAutoUpdate) cloned.updateMatrix();
   const ref = new THREE.Matrix4().makeScale(axis === 'x' ? -1 : 1, axis === 'y' ? -1 : 1, axis === 'z' ? -1 : 1);
-  new THREE.Matrix4().multiplyMatrices(ref, object.matrix).decompose(cloned.position, cloned.quaternion, cloned.scale);
-  cloned.updateMatrix();
+  cloned.matrix.premultiply(ref);
+  cloned.matrix.decompose(cloned.position, cloned.quaternion, cloned.scale);
+  cloned.matrixWorldNeedsUpdate = true;
   if (Array.isArray(pairs) && pairs.length === 2 && pairs[0] && pairs[1]) {
     const [A, B] = pairs, esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const rA = new RegExp(`${esc(A)}([A-Za-z0-9]*)$`), rB = new RegExp(`${esc(B)}([A-Za-z0-9]*)$`);
@@ -1535,4 +1596,171 @@ export function bevelMesh(mesh, radius, options = {}) {
   } finally {
     for (const m of live) m.delete();
   }
+}
+
+// ---- surface maps ----
+const hash2 = (x, y, seed) => {
+  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(seed + 1, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+};
+
+// Smooth value noise in 0..1 that wraps where u and v wrap, so a tile made with it has no seam. period: cells across the tile, or [x, y].
+export function tileNoise(u, v, period = 8, options = {}) {
+  const {seed = 0, octaves = 1} = options, [px, py] = Array.isArray(period) ? period : [period, period];
+  if (!Number.isSafeInteger(octaves) || octaves < 1) throw new Error('tileNoise: octaves must be a positive integer.');
+  const {lerp} = THREE.MathUtils;
+  let sum = 0, total = 0;
+  for (let o = 0; o < octaves; o++) {
+    const nx = Math.max(1, Math.round(px)) * 2 ** o, ny = Math.max(1, Math.round(py)) * 2 ** o, x = u * nx, y = v * ny, i = Math.floor(x), j = Math.floor(y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('tileNoise: coordinates and scaled periods must be finite.');
+    const fx = (x - i) * (x - i) * (3 - 2 * (x - i)), fy = (y - j) * (y - j) * (3 - 2 * (y - j));
+    const at = (a, b) => hash2(((a % nx) + nx) % nx, ((b % ny) + ny) % ny, seed + o * 101);
+    sum += lerp(lerp(at(i, j), at(i + 1, j), fx), lerp(at(i, j + 1), at(i + 1, j + 1), fx), fy) / 2 ** o;
+    total += 1 / 2 ** o;
+  }
+  return sum / total;
+}
+
+const SURFACE_FIELDS = ['color', 'roughness', 'metalness', 'height'];
+
+// MeshStandardMaterial parameters made from one function of (u, v): spread them into the material.
+// sample returns any of color (a 0..1 tone that material.color tints, or a colour as three.js takes it: THREE.Color, 0xrrggbb, '#rrggbb'), roughness, metalness, height (in model units).
+// tile is the size of one repeat in model units: give projectBoxUV(geometry, {scale: tile}) the same number.
+// The normal map follows glTF's convention, which is what the GLB's readers expect.
+export function surfaceMaps(sample, options = {}) {
+  const {size = 512, tile = 1, name = 'surface'} = options;
+  const [w, h] = Array.isArray(size) ? size : [size, size], [tx, ty] = Array.isArray(tile) ? tile : [tile, tile];
+  if (![w, h].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error('surfaceMaps: size must contain positive integer dimensions.');
+  const first = sample(0.5 / w, 0.5 / h) || {}, stray = Object.keys(first).filter(k => !SURFACE_FIELDS.includes(k));
+  if (first.height !== undefined && ![tx, ty].every(n => Number.isFinite(n) && n > 0)) throw new Error('surfaceMaps: tile dimensions must be finite and positive.');
+  if (stray.length || !Object.keys(first).length) throw new Error(`surfaceMaps: the sample returns ${stray.length ? `'${stray.join("', '")}'` : 'nothing'}; its fields are ${SURFACE_FIELDS.join(', ')}`);
+  const has = k => first[k] !== undefined, absent = SURFACE_FIELDS.filter(k => !has(k)), tint = new THREE.Color();
+  const color = has('color') && new Uint8Array(w * h * 4), orm = (has('roughness') || has('metalness')) && new Uint8Array(w * h * 4), height = has('height') && new Float32Array(w * h);
+  const finite = (value, field, x, y) => {
+    if (!Number.isFinite(value)) throw new Error(`surfaceMaps: ${field} is ${value} at u=${(x + 0.5) / w}, v=${(y + 0.5) / h}`);
+    return value;
+  };
+  const byte = (value, field, x, y) => Math.round(Math.min(1, Math.max(0, finite(value, field, x, y))) * 255);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, s = i === 0 ? first : sample((x + 0.5) / w, (y + 0.5) / h);
+    for (const k of absent) if (s[k] !== undefined) throw new Error(`surfaceMaps: '${k}' is returned for some texels only; return it for every texel`);
+    if (color) {
+      const c = s.color;
+      // a tone is 0..1; an integer above 1 can only be a hex colour
+      if (c?.isColor || typeof c === 'string' || (Number.isInteger(c) && c > 1)) { const hex = tint.set(c).getHex(THREE.SRGBColorSpace); color.set([hex >> 16, (hex >> 8) & 255, hex & 255, 255], i * 4); }
+      else { const g = byte(s.color, 'color', x, y); color.set([g, g, g, 255], i * 4); }
+    }
+    // a channel the sample does not give stays 1, so the material's own roughness or metalness still applies
+    if (orm) orm.set([255, has('roughness') ? byte(s.roughness, 'roughness', x, y) : 255, has('metalness') ? byte(s.metalness, 'metalness', x, y) : 255, 255], i * 4);
+    if (height) height[i] = finite(s.height, 'height', x, y);
+  }
+  const texture = (data, suffix, colorSpace) => {
+    const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+    Object.assign(t, {name: `${name}_${suffix}`, colorSpace, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, magFilter: THREE.LinearFilter, minFilter: THREE.LinearMipmapLinearFilter, generateMipmaps: true, anisotropy: 8, needsUpdate: true});
+    return t;
+  };
+  const out = {};
+  if (color) out.map = texture(color, 'color', THREE.SRGBColorSpace);
+  if (orm) {
+    out.roughnessMap = out.metalnessMap = texture(orm, 'orm', THREE.NoColorSpace);
+    if (has('roughness')) out.roughness = 1;
+    if (has('metalness')) out.metalness = 1;
+  }
+  if (height) {
+    const normal = new Uint8Array(w * h * 4), at = (x, y) => height[((y + h) % h) * w + ((x + w) % w)];
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const sx = (at(x + 1, y) - at(x - 1, y)) / ((2 * tx) / w), sy = (at(x, y + 1) - at(x, y - 1)) / ((2 * ty) / h), k = 127.5 / Math.hypot(sx, sy, 1);
+      normal.set([Math.round(127.5 - sx * k), Math.round(127.5 + sy * k), Math.round(127.5 + k), 255], (y * w + x) * 4);
+    }
+    out.normalMap = texture(normal, 'normal', THREE.NoColorSpace);
+  }
+  return out;
+}
+
+// ---- delivery join ----
+// One material group of a mesh as its own indexed geometry in `matrix`'s frame (a mirrored matrix keeps the faces outward).
+function piece(geometry, start, count, matrix) {
+  const index = geometry.index, total = index ? index.count : geometry.attributes.position.count;
+  const map = new Map(), order = [], out = [];
+  for (let i = start; i < Math.min(start + count, total); i++) {
+    const v = index ? index.getX(i) : i;
+    if (!map.has(v)) { map.set(v, order.length); order.push(v); }
+    out.push(map.get(v));
+  }
+  const g = new THREE.BufferGeometry();
+  for (const [key, a] of Object.entries(geometry.attributes)) g.setAttribute(key, remapAttribute(a, order));
+  if (matrix.determinant() < 0) {
+    for (let i = 0; i + 2 < out.length; i += 3) [out[i + 1], out[i + 2]] = [out[i + 2], out[i + 1]];
+    const tangent = g.attributes.tangent;
+    if (tangent?.itemSize === 4) for (let i = 0; i < tangent.count; i++) tangent.setW(i, -tangent.getW(i));
+  }
+  g.setIndex(out);
+  return g.applyMatrix4(matrix);
+}
+
+// Join a model's static meshes into one mesh per material, for delivery. Changes the object you pass and returns it.
+// A node stays its own node (and joins only what is inside it) when `keep` names it (name, glob or RegExp), its name starts UBX_,
+// it carries userData, it is invisible, or an animation clip drives it. Empties, lights, skinned and instanced meshes are left as they are.
+export function mergeByMaterial(root, options = {}) {
+  const patterns = [/^UBX_/, ...[options.keep ?? []].flat().map(k => (k instanceof RegExp ? k : new RegExp(`^${k.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`)))];
+  const driven = new Set();
+  root.traverse(o => o.animations.forEach(clip => clip.tracks.forEach(t => driven.add(THREE.PropertyBinding.parseTrackName(t.name).nodeName))));
+  const mergeable = o => o.isMesh && !o.isSkinnedMesh && !o.isInstancedMesh && !o.isBatchedMesh && !Object.keys(o.geometry.morphAttributes).length;
+  const walkable = o => o.type === 'Group' || o.type === 'Object3D' || mergeable(o);
+  // An animation writes local transforms. Reparenting its target would change every keyframe.
+  const kept = new Set([root]);
+  root.traverse(o => {
+    if (walkable(o) && (o.isMesh || o.children.length) && !o.animations.length &&
+        !driven.has(o.name) && !driven.has(o.uuid) && !Object.keys(o.userData).length && o.visible &&
+        !patterns.some(p => (p.global || p.sticky ? new RegExp(p) : p).test(o.name))) return;
+    for (let node = o; node && !kept.has(node); node = node.parent) kept.add(node);
+  });
+  updateAncestors(root);
+  const join = owner => {
+    const inverse = owner.matrixWorld.clone().invert(), buckets = new Map();
+    const take = node => {
+      for (const child of [...node.children]) {
+        if (kept.has(child)) {
+          if (walkable(child)) join(child);
+          continue;
+        }
+        take(child);
+        if (mergeable(child)) {
+          const materials = [child.material].flat(), matrix = inverse.clone().multiply(child.matrixWorld);
+          const {drawRange, index, attributes} = child.geometry;
+          const groups = Array.isArray(child.material) ? child.geometry.groups : [{start: 0, count: Infinity}];
+          const flags = {castShadow: child.castShadow, receiveShadow: child.receiveShadow, renderOrder: child.renderOrder, frustumCulled: child.frustumCulled};
+          for (const group of groups) {
+            const material = materials[group.materialIndex ?? 0];
+            if (!material) continue;
+            const start = Math.max(drawRange.start, group.start, 0);
+            const end = Math.min(drawRange.start + drawRange.count, group.start + group.count, index?.count ?? attributes.position.count);
+            const count = 3 * Math.floor((end - start) / 3);
+            if (count <= 0) continue;
+            const g = piece(child.geometry, start, count, matrix);
+            const key = [material.uuid, child.layers.mask, ...Object.values(flags), ...Object.entries(g.attributes).map(([k, a]) => `${k}:${a.itemSize}:${a.array.constructor.name}:${a.normalized}`).sort()].join('|');
+            if (!buckets.has(key)) buckets.set(key, {material, flags, mask: child.layers.mask, parts: [], from: new Set()});
+            buckets.get(key).parts.push(g);
+            buckets.get(key).from.add(child.name);
+          }
+        }
+        child.removeFromParent();
+      }
+    };
+    take(owner);
+    for (const {material, flags, mask, parts, from} of buckets.values()) {
+      // a mesh joined from one source keeps its name; names stay unique
+      const base = from.size === 1 && [...from][0] ? [...from][0] : `${owner.name || 'merged'}_${material.name || 'part'}`;
+      let name = base, k = 2;
+      while (root.getObjectByName(name)) name = `${base}_${k++}`;
+      const mesh = new THREE.Mesh(parts.length === 1 ? parts[0] : mergeGeometries(parts), material);
+      mesh.name = name;
+      Object.assign(mesh, flags);
+      mesh.layers.mask = mask;
+      owner.add(mesh);
+    }
+  };
+  join(root);
+  return root;
 }
