@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, colorRamp, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements} from 'three-kit/extras';
+import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
+import {ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, colorRamp, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, checkSweepFit, checkVisibility, surfacePlacements} from 'three-kit/extras';
 
 // closed = every edge (by welded position) is shared by exactly two triangles
 const closed = g => {
@@ -67,8 +68,92 @@ test('solidifyGeometry preserves normalized RGBA paint across rims and clipped w
   }
 });
 
-test('all thirteen names are exported', () => {
-  for (const f of [ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, colorRamp, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements]) assert.equal(typeof f, 'function');
+test('sweep checks locate missing and pinched sections and leave intact geometry alone', () => {
+  const curve = new THREE.LineCurve3(new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 1, 0));
+  const hose = new THREE.Mesh(SolidSweepGeometry.alongCurve(curve, {radius: 0.1, radialSegments: 16}));
+  const ev = new ManifoldEvaluator();
+  const cut = (x, sy) => new THREE.Mesh(new THREE.BoxGeometry(1, sy, 1).translate(x, 0, 0));
+  const warnings = [], save = console.warn;
+  console.warn = msg => warnings.push(msg);
+  try {
+    const original = Array.from(hose.geometry.index.array);
+    const pinch = ev.fitAgainst(hose, cut(0.48, 0.2));
+    const split = ev.fitAgainst(hose, cut(0, 0.2));
+    const loss = ev.fitAgainst(new THREE.Mesh(new THREE.BoxGeometry()), cut(0.2, 2));
+    const clean = ev.fitAgainst(hose, cut(1.5, 1));
+    assert.ok(loss.geometry.index.count);
+    assert.deepEqual(checkSweepFit(clean, curve, {radius: 0.1}), []);
+    assert.deepEqual(checkSweepFit(hose, curve, {radius: t => 0.1}), []);
+    const [issue] = checkSweepFit(pinch, curve, {radius: 0.1});
+    assert.ok(issue.at > 0.44 && issue.at < 0.56 && issue.fraction < 0.45 && issue.fraction > 0.32);
+    assert.equal(checkSweepFit(split.geometry, curve, {radius: 0.1})[0].fraction, 0);
+    assert.deepEqual(checkSweepFit(split, curve, {radius: 0.1, end: 0.4}), []);
+    assert.throws(() => checkSweepFit(hose, curve, {radius: -1}), /radius/);
+    assert.throws(() => checkSweepFit(hose, curve, {radius: 1, samples: 0}), /samples/);
+    assert.deepEqual(Array.from(hose.geometry.index.array), original);
+    assert.ok(warnings.some(w => w.includes('sweep diameter')));
+    assert.ok(warnings.some(w => w.includes('split from 1 to 2')));
+    assert.ok(warnings.some(w => w.includes('removed 80.0%')));
+    assert.equal(warnings.length, 3);
+    // An end seating is intentional. Keep the full run available to explicit probes.
+    const seated = ev.fitAgainst(hose, new THREE.Mesh(new THREE.BoxGeometry(1, 0.1, 1).translate(0, 1, 0)));
+    assert.equal(warnings.length, 3);
+    assert.equal(checkSweepFit(seated, curve, {radius: 0.1})[0].fraction, 0);
+    assert.deepEqual(checkSweepFit(seated, curve, {radius: 0.1, end: 0.9}), []);
+  } finally { console.warn = save; }
+});
+
+test('visibility respects hierarchy, selected details, glass and open sight lines', () => {
+  const root = new THREE.Group(), part = new THREE.Group();
+  const led = new THREE.Mesh(new THREE.SphereGeometry(0.1), new THREE.MeshStandardMaterial({emissive: 0xffcc00}));
+  led.name = 'led';
+  const cover = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshPhysicalMaterial());
+  root.add(part); part.add(led, cover);
+  root.rotation.z = 0.4; root.position.x = 2; part.scale.set(-1, 1.1, 1);
+  assert.deepEqual(checkVisibility(root).map(i => i.mesh), ['led']);
+  cover.material.transmission = 1;
+  assert.deepEqual(checkVisibility(root), []);
+  cover.material.transmission = 0;
+  cover.material.transparent = true;
+  assert.deepEqual(checkVisibility(root), []);
+  cover.material.transparent = false;
+  led.material.emissive.set(0);
+  assert.deepEqual(checkVisibility(root), []);
+  const selected = {include: mesh => mesh === led};
+  assert.equal(checkVisibility(root, selected).length, 1);
+  led.position.x = 0.65;
+  assert.deepEqual(checkVisibility(root, selected), []);
+  part.visible = false;
+  assert.deepEqual(checkVisibility(root, selected), []);
+});
+
+test('a buried emissive group and a split inside a bundle survive merging as diagnostics', () => {
+  const lamp = new THREE.MeshStandardMaterial({emissive: 0xffcc66, name: 'status'});
+  const shell = new THREE.MeshStandardMaterial();
+  const body = new THREE.Mesh(mergeGeometries([
+    new THREE.TorusGeometry(0.25, 0.04), new THREE.BoxGeometry()
+  ], true), [lamp, shell]);
+  assert.deepEqual(checkVisibility(body).map(i => i.material), ['status']);
+  shell.visible = false;
+  assert.deepEqual(checkVisibility(body), []);
+
+  const path = new THREE.LineCurve3(new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 1, 0));
+  const tube = SolidSweepGeometry.alongCurve(path, {radius: 0.05});
+  const bundle = new THREE.Mesh(mergeGeometries([
+    tube, new THREE.CylinderGeometry(0.08, 0.08, 0.1, 16).translate(0, 0.4, 0)
+  ]));
+  assert.deepEqual(checkSweepFit(bundle, path, {radius: 0.05}), []);
+  const save = console.warn, warnings = [];
+  console.warn = w => warnings.push(w);
+  try {
+    const fitted = new ManifoldEvaluator().fitAgainst(bundle, new THREE.Mesh(new THREE.BoxGeometry(1, 0.15, 1)));
+    assert.equal(checkSweepFit(fitted, path, {radius: 0.05})[0].fraction, 0);
+    assert.match(warnings.join(' '), /split from 1 to 2/);
+  } finally { console.warn = save; }
+});
+
+test('all fifteen names are exported', () => {
+  for (const f of [ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, colorRamp, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, checkSweepFit, checkVisibility, surfacePlacements]) assert.equal(typeof f, 'function');
 });
 test('ManifoldEvaluator subtract is watertight', () => {
   const r = new ManifoldEvaluator().subtract(box(1, 1, 1), box(0.4, 2, 0.4));

@@ -61,6 +61,14 @@ Use the coordinate that follows the form. The orb repeats around U and clamps V 
 - **Thin translucent surfaces** — Return `alpha` from the same sample as `color`. The helper packs coverage in the color map and enables blending when needed. For a sharp cutout, set `transparent: false, alphaTest: 0.5` after spreading the maps. Check overlapping translucent pieces from several angles for sorting artifacts.
 - **Glass and glow** — Use `THREE.MeshPhysicalMaterial` with full opacity and transmission for clear glass. Put the background in the scene so it appears through the glass. For a luminous pattern, return `emissive` from the sampler and set `emissiveIntensity` on the material. Light nearby surfaces separately.
 
+## Route cables before cutting
+
+Keep the path and radius you used to build a hose. Leave clearance for the widest rib and each clip. For a cable outside a rib, its centerline needs at least the rib radius plus the cable radius. Check the outside of the cable against the available envelope too. If it cannot fit, reroute it or model a deliberate channel.
+
+Use `fitAgainst` to seat the ends. It subtracts everything inside the target, including the middle of a cable. Check a merged bundle with `checkSweepFit(bundle, path, {radius, start: 0.1, end: 0.9})` for each path in the bundle's local frame. Choose the interval to match the actual sockets. A clean overlap check alone cannot confirm that the cable survived the cut.
+
+Run `checkVisibility(root)` on the assembled model to look for buried lights. Pass `{include: (mesh, mat) => mat.name === 'badge'}` to inspect a decorative material instead. Inspect flagged surfaces from the outside and through any glass. A narrow viewing angle can fall between samples.
+
 ## Check the result
 
 Inspect the silhouette and seams from the front, side and underside, then at game distance. For moving parts, use `checkPoseFit` on named pairs of closed meshes throughout a clip. Check poses between keyframes. Keep independently moving pieces separate if you use `mergeByMaterial` on the static parts.

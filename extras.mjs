@@ -479,6 +479,204 @@ function flipSliversInGeometry(geometry, cosMin = 0.9995, maxPasses = 6) {
   return totalFlips;
 }
 
+// Look for a clear line of sight from a detail to the exterior. This is a
+// static geometry probe, independent of the camera, lighting and texture values.
+export function checkVisibility(root, {include, occluder, samples = 32} = {}) {
+  if (!root?.isObject3D || !Number.isSafeInteger(samples) || samples < 1 || (include && typeof include !== 'function')) {
+    throw new Error('checkVisibility: expected an Object3D, positive integer samples and an optional include function');
+  }
+  root.updateWorldMatrix(true, true);
+  const targets = [], blockers = [];
+  root.traverseVisible(mesh => {
+    const g = mesh.geometry, pos = g?.attributes?.position;
+    if (!mesh.isMesh || !pos || mesh.isInstancedMesh || mesh.isSkinnedMesh ||
+        mesh.morphTargetInfluences?.some(Boolean) || !mesh.matrixWorld.determinant()) return;
+    const count = g.index?.count ?? pos.count, groups = Array.isArray(mesh.material)
+      ? g.groups : [{start: 0, count, materialIndex: 0}];
+    const opaque = [];
+    for (const group of groups) {
+      const mat = Array.isArray(mesh.material) ? mesh.material[group.materialIndex] : mesh.material;
+      if (!mat?.visible) continue;
+      const start = Math.max(group.start, g.drawRange.start);
+      const end = Math.min(group.start + group.count, g.drawRange.start + g.drawRange.count, count);
+      const size = Math.floor((end - start) / 3);
+      if (size < 1) continue;
+      if (include ? include(mesh, mat) : mat.emissiveIntensity > 0 && mat.emissive?.getHex() !== 0) {
+        targets.push({mesh, mat, start, size});
+      }
+      // A hole in a cutout or a transparent layer could expose another part.
+      if (!mat.transparent && !mat.transmission && !mat.alphaTest && !mat.alphaHash && mat.colorWrite !== false) {
+        opaque.push({start, size});
+      }
+    }
+    if (opaque.length && (!occluder || occluder(mesh))) blockers.push({mesh, opaque});
+  });
+  if (!targets.length) return [];
+  for (const b of blockers) {
+    const g = b.mesh.geometry, pos = g.attributes.position;
+    b.inverse = b.mesh.matrixWorld.clone().invert();
+    b.box = new THREE.Box3().setFromBufferAttribute(pos).applyMatrix4(b.mesh.matrixWorld);
+  }
+  const ray = new THREE.Ray(), local = new THREE.Ray(), tri = new THREE.Triangle();
+  const blocked = b => {
+    if (!ray.intersectsBox(b.box)) return false;
+    if (!b.tree) {
+      const g = b.mesh.geometry, support = new THREE.BufferGeometry();
+      support.setAttribute('position', g.attributes.position);
+      const indices = [];
+      for (const {start, size} of b.opaque) for (let i = start; i < start + 3 * size; i++) {
+        indices.push(g.index ? g.index.getX(i) : i);
+      }
+      support.setIndex(indices);
+      b.tree = new MeshBVH(support);
+    }
+    local.copy(ray).applyMatrix4(b.inverse);
+    return !!b.tree.raycastFirst(local, THREE.DoubleSide);
+  };
+  const axes = [];
+  for (let i = 0; i < 3; i++) for (const sign of [1, -1]) axes.push(new THREE.Vector3().setComponent(i, sign));
+  const visible = ({mesh, mat, start, size}) => {
+    const g = mesh.geometry, n = Math.min(samples, size), normal = new THREE.Vector3();
+    const point = new THREE.Vector3();
+    for (let i = 0; i < n; i++) {
+      const j = start + 3 * Math.floor((i + 0.5) * size / n);
+      tri.setFromAttributeAndIndices(g.attributes.position, ...[j, j+1, j+2].map(k => g.index ? g.index.getX(k) : k));
+      for (const p of [tri.a, tri.b, tri.c]) p.applyMatrix4(mesh.matrixWorld);
+      tri.getNormal(normal);
+      if (!normal.lengthSq()) continue;
+      if ((mesh.matrixWorld.determinant() < 0) !== (mat.side === THREE.BackSide)) normal.negate();
+      tri.getMidpoint(point);
+      const offset = Math.sqrt(tri.getArea()) * 1e-5;
+      for (const dir of [normal, ...axes]) {
+        const dot = dir.dot(normal);
+        if (Math.abs(dot) < 1e-6 || (mat.side !== THREE.DoubleSide && dot < 0)) continue;
+        ray.direction.copy(dir);
+        ray.origin.copy(point).addScaledVector(dir, offset);
+        if (!blockers.some(blocked)) return true;
+      }
+    }
+    return false;
+  };
+  return targets.filter(t => !visible(t)).map(({mesh, mat, start, size}) =>
+    ({mesh: mesh.name, material: mat.name, start, samples: Math.min(samples, size)}));
+}
+
+// Compare a round cable with its intended path, in geometry-local units.
+// Walk through the signed front/back hits on each diameter so overlapping
+// sleeves count once and an empty gap between two pieces never counts as metal.
+export function checkSweepFit(mesh, curve, options = {}) {
+  const {radius, samples = 96, minFraction = 0.65, start = 0, end = 1} = options;
+  const g = mesh?.isMesh ? mesh.geometry : mesh;
+  if (!g?.attributes?.position || !curve?.getPointAt || !curve?.getTangentAt ||
+      !Number.isSafeInteger(samples) || samples < 1 || ![start, end, minFraction].every(Number.isFinite) ||
+      start < 0 || end > 1 || start >= end || minFraction <= 0 || minFraction > 1) {
+    throw new Error('checkSweepFit: expected geometry, curve, positive samples, 0 <= start < end <= 1 and minFraction in (0, 1]');
+  }
+  const support = new THREE.BufferGeometry();
+  support.setAttribute('position', g.attributes.position);
+  support.setIndex(g.index);
+  const tree = (g.index?.count ?? g.attributes.position.count) ? new MeshBVH(support, {indirect: true}) : null;
+  const ray = new THREE.Ray(), u = new THREE.Vector3(), v = new THREE.Vector3();
+  const issues = [];
+  let run;
+  for (let i = 0; i < samples; i++) {
+    const t = start + (end - start) * ((i + 0.5) / samples);
+    const r = typeof radius === 'function' ? radius(t) : radius;
+    const p = curve.getPointAt(t), tangent = curve.getTangentAt(t);
+    if (!(Number.isFinite(r) && r > 0 && p.isVector3 && tangent.isVector3 && tangent.lengthSq() > 0)) {
+      throw new Error('checkSweepFit: expected a 3D path with a tangent and positive finite radius at ' + t);
+    }
+    u.set(0, 1, 0);
+    if (Math.abs(tangent.y) > 0.9) u.set(1, 0, 0);
+    u.cross(tangent).normalize();
+    v.crossVectors(tangent, u).normalize();
+    let centered = 2 * r, longest = 0;
+    for (let k = 0; k < 8; k++) {
+      const a = (k + 0.137) * Math.PI / 8;
+      ray.direction.copy(u).multiplyScalar(Math.cos(a)).addScaledVector(v, Math.sin(a));
+      ray.origin.copy(p).addScaledVector(ray.direction, -r);
+      // Start outside the solid by traversing the ray from infinity back to -r.
+      const hits = tree ? tree.raycast(ray, THREE.DoubleSide).sort((a, b) => b.distance - a.distance) : [];
+      let depth = 0, far = 0, centerSpan = 0;
+      const segment = near => {
+        longest = Math.max(longest, far - near);
+        if (near <= r && far >= r) centerSpan = far - near;
+      };
+      for (const hit of hits) {
+        const side = hit.face.normal.dot(ray.direction);
+        if (Math.abs(side) < 1e-9) continue;
+        const prev = depth;
+        depth += Math.sign(side);
+        if (!prev && depth) far = Math.min(2 * r, hit.distance);
+        if (prev && !depth) segment(hit.distance);
+      }
+      if (depth) segment(0);
+      centered = Math.min(centered, centerSpan);
+    }
+    // A cut past the axis leaves some rays entirely empty. In that case
+    // report the largest surviving off-axis span instead of claiming a gap.
+    const fraction = (centered || longest) / (2 * r);
+    if (fraction >= minFraction) { run = null; continue; }
+    if (!run) {
+      run = {from: t, to: t, at: t, fraction, diameter: 2 * r, point: p.toArray()};
+      issues.push(run);
+    }
+    run.to = t;
+    if (fraction < run.fraction) Object.assign(run, {at: t, fraction, diameter: 2 * r, point: p.toArray()});
+  }
+  return issues;
+}
+
+// These hints stay outside geometry, userData and GLB files. Only an unmodified
+// round sweep can be tested automatically. For merged parts pass the original
+// path explicitly to checkSweepFit.
+const sweepPaths = new WeakMap();
+
+function fitStats(man) {
+  const parts = man.decompose();
+  let joined, solids;
+  try {
+    // A merged cable and its overlapping clips start as several shells.
+    // Count their connected union, or cutting through the cable can appear
+    // to *decrease* the piece count. Never union a negative cavity away.
+    const positive = parts.filter(c => c.volume() > 0);
+    const stats = {volume: Math.abs(man.volume()), shells: positive.length};
+    if (positive.length < 2) return {...stats, pieces: positive.length};
+    if (positive.length !== parts.length || parts.length > 128 || man.numTri() > 50000) return stats;
+    joined = Manifold.union(parts);
+    if (joined.status() !== 'NoError') return stats;
+    solids = joined.decompose();
+    return {...stats, pieces: solids.filter(c => c.volume() > 0).length};
+  } finally {
+    for (const part of solids || []) part.delete();
+    joined?.delete();
+    for (const part of parts) part.delete();
+  }
+}
+
+function fitWarnings(part, geometry, before, after) {
+  const issues = [];
+  // Compare like with like when a cavity or complexity bound precludes a union.
+  const key = before.pieces != null && after.pieces != null ? 'pieces' : 'shells';
+  if (after[key] > before[key]) issues.push('split from ' + before[key] + ' to ' + after[key] + (key === 'pieces' ? ' solids' : ' shells'));
+  if (before.volume > 0 && after.volume < 0.5 * before.volume) {
+    issues.push('removed ' + (100 * (1 - after.volume / before.volume)).toFixed(1) + '% of the volume');
+  }
+  const path = sweepPaths.get(part.geometry);
+  if (path && path.position === part.geometry.attributes.position && path.version === path.position.version &&
+      after.volume < before.volume * (1 - 1e-6)) {
+    const opts = {radius: path.radius, start: 0.1, end: 0.9, minFraction: 0.6};
+    const worst = checkSweepFit(geometry, path.curve, opts).sort((a,b) => a.fraction - b.fraction)[0];
+    if (worst && !checkSweepFit(part.geometry, path.curve, opts).length) {
+      issues.push('only ' + Math.round(worst.fraction * 100) + '% of the sweep diameter remains at t=' + worst.at.toFixed(3));
+    }
+  }
+  if (!issues.length) return;
+  const message = "fitAgainst '" + (part.name || 'part') + "': " + issues.join(', ') + '. Inspect the cut and route exposed runs clear of their supports.';
+  if (globalThis.__kitNote) globalThis.__kitNote('fit-loss', message);
+  else console.warn('ManifoldEvaluator: ' + message);
+}
+
 export class ManifoldEvaluator {
   constructor() {
     this.attributes = ['position', 'uv', 'normal'];
@@ -694,6 +892,7 @@ export class ManifoldEvaluator {
     let out;
     try {
       let acc = this._brushState(part, identity, names, widths, part.name || 'part', live);
+      const before = targetMeshes.length ? fitStats(acc.man) : null;
       for (let i = 0; i < targetMeshes.length; i++) {
         const t = targetMeshes[i];
         const tb = (preserveMaterial || !t.material)
@@ -708,8 +907,10 @@ export class ManifoldEvaluator {
         drop(acc); drop(sub);
         acc = next;
       }
+      const after = before && fitStats(acc.man);
       out = makeBrush(part);
       this._emitMesh(out, identity, acc, names, widths, live);
+      if (before && out.geometry.index?.count) fitWarnings(part, out.geometry, before, after);
     } finally {
       for (const m of live) m.delete();
     }
@@ -1223,7 +1424,15 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
       }
       sections.push(ring);
     }
-    return new SolidSweepGeometry(sections, {capStart, capEnd, closeLoop, swapUv, symmetricAxis, creaseAngle});
+    const geometry = new SolidSweepGeometry(sections, {capStart, capEnd, closeLoop, swapUv, symmetricAxis, creaseAngle});
+    if (!profile && radius > 0 && typeof radius === 'number' && !closeLoop && capStart && capEnd) {
+      const position = geometry.attributes.position;
+      // An immutable polyline of the actual stations, including for custom curves.
+      const path = new THREE.CurvePath();
+      for (let i = 1; i < pts.length; i++) path.add(new THREE.LineCurve3(pts[i-1], pts[i]));
+      sweepPaths.set(geometry, {position, version: position.version, radius, curve: path});
+    }
+    return geometry;
   }
 
   static fromStations(stations, options = {}) {

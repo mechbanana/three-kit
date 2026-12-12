@@ -73,6 +73,8 @@ The kit leaves Three.js bindings and prototypes unchanged. The examples below as
 | `colorRamp(stops, {space})` | sample a gradient at any position, for a texture or vertex colors |
 | `surfaceMaps(sample, {tile, size, name, wrapS, wrapT})` | make base color, opacity, emissive, roughness-metalness and normal maps in one pass |
 | `tileNoise(u, v, cells, {seed, octaves})` | noise that wraps with the tile, so there is no seam |
+| `checkSweepFit(mesh, curve, {radius})` | find narrow or missing sections of a round cable after fitting |
+| `checkVisibility(root)` | look for covered lights or selected decorative surfaces |
 | `mergeByMaterial(root, {keep})` | join a model into one mesh per material, keeping the nodes that must stay apart |
 
 Booleans and bevels work on closed solids. Ordinary boolean results carry the first input's world transform. Add them to the scene root.
@@ -327,6 +329,25 @@ const petal = new THREE.MeshStandardMaterial({
 
 For glass, start with `new THREE.MeshPhysicalMaterial({transmission: 0.95, roughness: 0.08, thickness: 0.01, ior: 1.46})` and a lit environment. Keep opacity at 1. Check both sides against light and dark backgrounds in your target viewer. Glass depends on renderer support for transmission. Blended surfaces can sort incorrectly where they intersect.
 
+## Checking fitted detail
+
+`fitAgainst` warns if a cut splits a solid, removes over half the volume, or leaves less than 60% of a simple round sweep's diameter along its middle 80%. The automatic path check applies to an unmodified, capped, constant-radius `alongCurve` geometry. For assemblies with overlapping components the piece check compares their union where practical. Cavities and large meshes (over 128 components or 50,000 triangles) use shell counts instead. Warnings leave the fitted geometry unchanged.
+
+```js
+import {checkSweepFit, checkVisibility} from 'three-kit/extras';
+
+const pinches = checkSweepFit(fittedCable, curve, {
+  radius: 0.006, start: 0.1, end: 0.9, samples: 240, minFraction: 0.65
+});
+const buriedLights = checkVisibility(model);
+```
+
+Pass a closed mesh or geometry and a 3D curve in the same local frame. Use a positive radius or a function of normalized arc length. The defaults sample the entire run at 96 midpoints and report spans below 65% of the requested diameter. Each result gives the sampled range `from` and `to`, the worst location `at`, its local `point`, the intended `diameter` and the retained `fraction`. Choose `start` and `end` to omit intentional sockets. Run it once per route on merged geometry.
+
+The estimate uses eight lines through the center at each station. It measures the narrowest continuous span containing the center. When a cut removes the center, it reports the longest surviving span on those lines. Nearby solids in the same mesh can mask a gap. Increase the sample count for narrow ribs and inspect suspect sections in profile.
+
+`checkVisibility` casts rays from up to 32 triangle centers per emissive material group. It returns `{mesh, material, start, samples}` for groups with no sampled view outside. Use `{include: (mesh, mat) => mat.name === 'badge', samples: 64}` to choose targets and `occluder: mesh => mesh.visible` to filter blockers. The test skips skinned, instanced and actively morphed meshes and treats transparent, transmitting and cutout materials as possible openings. It cannot guarantee visibility from a particular camera.
+
 ## Merging static parts
 
 `mergeByMaterial(root, {keep: ['door', 'socket_*']})` changes and returns the supplied hierarchy. It joins compatible static meshes by material and honours draw ranges, layers, shadows and render order. It preserves animation targets and their local coordinate systems, tagged nodes, hidden nodes, collision proxies and named exceptions. Geometry inside a kept group can still merge. Attach any animation clips to the hierarchy before merging, or use `keep` for parts animated externally.
@@ -425,7 +446,7 @@ Include the entire skeleton under the root for pose checks and `mirrorSubtree`. 
 
 ## Source
 
-`extras.mjs` is exported unchanged (sha256 `ce96317aed43a9366698356e1cd3d9d2eef522298ce3efcfe58cb6812a40d2ad`) from the project it was written in; fixes happen there and are re-exported here.
+`extras.mjs` is exported unchanged (sha256 `e67aeaaa2bd7b30e367c1f059395ea8a1ebe2a364d4462159aaecb96df8017f5`) from the project it was written in; fixes happen there and are re-exported here.
 
 ## License
 
