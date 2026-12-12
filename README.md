@@ -1,32 +1,57 @@
-# three-kit
+# three-kit · 3D modeling for Three.js
 
-Extra modelling tools for [three.js](https://threejs.org): watertight booleans, bevels and fillets, closed sweeps and lofts, shell thickening, box UVs and symmetry helpers.
+Build meshes in JavaScript with watertight CSG booleans, bevels, curve sweeps and lofts. Fit panels and trim to curved surfaces using the same geometry you already render. The results are ordinary [Three.js](https://threejs.org/) meshes and buffer geometries.
 
-three-kit adds new names only. It patches nothing in three.js and re-exports nothing from it, so `THREE.Mesh` is still `THREE.Mesh` and your existing code keeps working.
+| Three.js · flat extrusions | Three.js + three-kit · fitted layers |
+|:---:|:---:|
+| [![Radio with a flat grille that stands away from the rounded corners](examples/flat.png)](examples/flat.mjs) | [![Radio with a grille and two stripes that wrap around the curved shell](examples/fitted.png)](examples/fitted.mjs) |
+| [View the flat version](examples/flat.mjs) | [View the fitted version](examples/fitted.mjs) |
+
+Both radios use the [same 44 parts](examples/radio.mjs), materials, camera and lighting. Look at the left edge of the grille. A straight `ExtrudeGeometry` meets the cabinet in the middle and leaves a gap at the corners. [`solidifyGeometry`](#solidifygeometry) uses the cabinet’s surface for the grille, then offsets both stripes by the grille’s thickness.
+
+<details>
+<summary>Compare the fit from the side</summary>
+
+| Flat grille | Fitted grille |
+|:---:|:---:|
+| ![A wedge-shaped gap between the grille and the cabinet](examples/flat-side.png) | ![The grille follows the cabinet around the top and bottom corners](examples/fitted-side.png) |
+
+</details>
+
+## Install
+
+```sh
+npm install three@~0.187.0 github:mechbanana/three-kit
+```
+
+Install directly from GitHub. The package has no npm registry listing yet. It uses `three` as a peer dependency and includes [manifold-3d](https://github.com/elalish/manifold) 3.5.5. Importing `three-kit/extras` loads WebAssembly with top-level `await`. Use Node.js 20+ or a browser build that supports ES2022 modules.
+
+## Quick start
+
+Cut a hole in a plate and chamfer its edges. Add this to an existing scene with a camera and lights.
 
 ```js
 import * as THREE from 'three';
 import {ManifoldEvaluator, bevelMesh} from 'three-kit/extras';
 
+const material = new THREE.MeshStandardMaterial({color: 0x008c91});
 const evaluator = new ManifoldEvaluator();
 const plate = new THREE.Mesh(new THREE.BoxGeometry(1, 0.1, 1), material);
 const hole = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 1, 32), material);
 
-const cut = evaluator.subtract(plate, hole);           // a closed, watertight Mesh
-scene.add(bevelMesh(cut, 0.01, {style: 'chamfer'}));   // soften its convex edges
+const cut = evaluator.subtract(plate, hole);
+scene.add(bevelMesh(cut, 0.01, {style: 'chamfer'}));
 ```
 
-Examples below use a `scene` and a `material` (any `THREE.Material`) that you already have.
+To try the radio, copy the three `.mjs` files from [examples](examples/) into an `examples` folder next to your scene module. Switch the import to `./examples/flat.mjs` to compare.
 
-## Install
+```js
+import radio from './examples/fitted.mjs';
 
-```sh
-npm i three github:mechbanana/three-kit
+scene.add(radio);
 ```
 
-three-kit is not on the npm registry yet. It needs `three` `~0.187.0` as a peer dependency and brings [`manifold-3d`](https://github.com/elalish/manifold) 3.5.5 with it.
-
-Import from the one subpath, `three-kit/extras`. It is an ES module only. Importing it loads the manifold-3d wasm with a top-level `await`, so your bundler or runtime must support es2022 and ESM top-level await (Node 20 or newer; every current browser).
+The kit leaves Three.js bindings and prototypes unchanged. The examples below assume you have a `scene` and a `material`.
 
 ## What is in it
 
@@ -35,7 +60,7 @@ Import from the one subpath, `three-kit/extras`. It is an ES module only. Import
 | [`ManifoldEvaluator`](#manifoldevaluator) | union, subtract and intersect meshes into a watertight result |
 | [`bevelMesh`](#bevelmesh) | chamfer or fillet the edges of a solid, after its booleans |
 | [`SolidSweepGeometry`](#solidsweepgeometry) | sweep a profile along a curve, or loft stations, into a closed solid |
-| [`solidifyGeometry`](#solidifygeometry) | turn an open sheet (cloth, cape, visor) into a closed shell |
+| [`solidifyGeometry`](#solidifygeometry) | thicken a sheet or [fit armor and trim](#fitted-armor-and-trim) to a curved mesh |
 | [`projectBoxUV`](#projectboxuv) | give a solid clean box-projected UVs |
 | [`symmetrizeMesh`](#symmetrizemesh) | mirror one half of a mesh into a closed symmetric solid |
 | [`mirrorSubtree`](#mirrorsubtree) | mirror a whole hierarchy and swap its `_L` and `_R` names |
