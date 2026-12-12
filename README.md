@@ -220,7 +220,11 @@ band(0.05, 0.006, plateThickness, 0xffb24a);
 scene.add(body);
 ```
 
-Shape the region in the body's local coordinates. Extend it through the full wall. For a front panel, stop the region before the back of the body. Keep the stripe inside the plate's outline. Use thin layers relative to the tightest bend. Deep offsets at folds can intersect themselves. Regenerate the pieces if you edit the source geometry.
+Shape the region in the body's local coordinates. Extend it through the full wall. For a front panel, stop the region before the back of the body. Keep the stripe inside the plate's outline. Use thin layers relative to the tightest bend. Deep offsets at folds can intersect themselves.
+
+**Stacking more details.** Add up only the layers directly under each piece. A second stripe beside the first uses `baseOffset: plateThickness`. A badge on top of the first stripe uses `baseOffset: plateThickness + 0.006`. Rebuild all the layers if you change the body.
+
+**Check the fit in profile.** Follow the seam from end to end, especially around tight bends. The [flat radio grille](examples/flat-side.png) touches in the middle and lifts at the corners. The [fitted grille](examples/fitted-side.png) follows the cabinet all the way around the bend. If you see an unintended gap, check the source geometry and offsets. `fitAgainst` removes overlap and cannot fill a gap.
 
 ## projectBoxUV
 
