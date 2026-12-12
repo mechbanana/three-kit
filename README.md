@@ -24,7 +24,7 @@ Both radios use the [same 44 parts](examples/radio.mjs), materials, camera and l
 npm install three@~0.187.0 github:mechbanana/three-kit
 ```
 
-Install directly from GitHub. The package has no npm registry listing yet. It uses `three` as a peer dependency and includes [manifold-3d](https://github.com/elalish/manifold) 3.5.5. Importing `three-kit/extras` loads WebAssembly with top-level `await`. Use Node.js 20+ or a browser build that supports ES2022 modules.
+Install directly from GitHub. The package has no npm registry listing yet. It uses `three` as a peer dependency and includes [manifold-3d](https://github.com/elalish/manifold) 3.5.5 and [three-mesh-bvh](https://github.com/gkjohnson/three-mesh-bvh). Importing `three-kit/extras` loads WebAssembly with top-level `await`. Use Node.js 20+ or a browser build that supports ES2022 modules.
 
 ## Quick start
 
@@ -53,11 +53,15 @@ scene.add(radio);
 
 The kit leaves Three.js bindings and prototypes unchanged. The examples below assume you have a `scene` and a `material`.
 
+[Organic modeling guide](#organic-surfaces-and-moving-parts) · [Fitted armor and trim](#fitted-armor-and-trim)
+
 ## What is in it
 
 | Name | Use it to |
 |---|---|
-| [`ManifoldEvaluator`](#manifoldevaluator) | union, subtract and intersect meshes into a watertight result |
+| [`ManifoldEvaluator`](#manifoldevaluator) | join, subtract or intersect solids, or [blend base shapes](#blend-base-shapes) |
+| [`surfacePlacements`](#place-details-along-a-surface) | distribute oriented details with a minimum spacing |
+| [`checkPoseFit`](#check-the-moving-assembly) | inspect contacts and clearances through a clip |
 | [`bevelMesh`](#bevelmesh) | chamfer or fillet the edges of a solid, after its booleans |
 | [`SolidSweepGeometry`](#solidsweepgeometry) | sweep a profile along a curve, or loft stations, into a closed solid |
 | [`solidifyGeometry`](#solidifygeometry) | thicken a sheet or [fit armor and trim](#fitted-armor-and-trim) to a curved mesh |
@@ -68,11 +72,11 @@ The kit leaves Three.js bindings and prototypes unchanged. The examples below as
 | `tileNoise(u, v, cells, {seed, octaves})` | noise that wraps with the tile, so there is no seam |
 | `mergeByMaterial(root, {keep})` | join a model into one mesh per material, keeping the nodes that must stay apart |
 
-Booleans and bevels work on closed solids and return closed solids. All results are in world space.
+Booleans and bevels work on closed solids. Ordinary boolean results carry the first input's world transform. Add them to the scene root.
 
 ## ManifoldEvaluator
 
-Boolean operations on [manifold-3d](https://github.com/elalish/manifold). Each call returns a new indexed `THREE.Mesh` whose geometry is closed and manifold, which the `Evaluator` in [three-bvh-csg](https://github.com/gkjohnson/three-bvh-csg) does not promise. Each input's world matrix is applied first; the result sits at the origin with its vertices in world space. Materials are kept as geometry groups.
+Boolean operations on [manifold-3d](https://github.com/elalish/manifold). The `union`, `subtract` and `intersect` methods return a new indexed mesh. They evaluate the geometry relative to the first mesh and keep materials as geometry groups.
 
 ```js
 import {ManifoldEvaluator} from 'three-kit/extras';
@@ -140,7 +144,7 @@ A `THREE.BufferGeometry` for closed, watertight sweeps and lofts, with UVs that 
 | `steps` | `16` | samples along the curve |
 | `radialSegments` | `12` | points around the default round profile |
 | `radius` | `0.05` | a radius, a pair of ellipse radii, or a function of the distance fraction `t` returning either |
-| `profile` | round | a custom cross-section: an array of `[x, y]` or `{x, y}` points |
+| `profile` | round | an array of `[x, y]` or `{x, y}` points, or a function `(t, angle) => [x, y]` in local units. Replaces `radius` |
 | `twist` | `0` | total rotation over the whole curve, in radians (or a function `t => radians`, with `t` from 0 to 1) |
 | `up` | automatic | a `Vector3` (or `[x, y, z]`) that sets the starting orientation of the profile |
 | `capStart`, `capEnd` | `true` | close the ends |
@@ -299,6 +303,92 @@ const paint = new THREE.MeshStandardMaterial({
 
 `mergeByMaterial(root, {keep: ['door', 'socket_*']})` changes and returns the supplied hierarchy. It joins compatible static meshes by material and honours draw ranges, layers, shadows and render order. It preserves animation targets and their local coordinate systems, tagged nodes, hidden nodes, collision proxies and named exceptions. Geometry inside a kept group can still merge. Attach any animation clips to the hierarchy before merging, or use `keep` for parts animated externally.
 
+## Organic surfaces and moving parts
+
+### Shape a continuous silhouette
+
+`fromStations` defaults to one interval per span. For interpolated lofts, use strictly increasing or decreasing heights.
+
+Use a few cross-sections for the outline. `stepsPerSpan` adds rings between stations with a shape-preserving cubic curve. The curve passes through each station and respects local minima and maxima, even at uneven heights. Set both radii to zero at either end for a point. Keep at least one full ring.
+
+```js
+import {SolidSweepGeometry} from 'three-kit/extras';
+
+const bud = SolidSweepGeometry.fromStations([
+  {y: 0, rx: 0.04},
+  {y: 0.4, rx: 0.08, cx: 0.04},
+  {y: 0.7, rx: 0.24, rz: 0.18, cx: 0.08},
+  {y: 0.9, rx: 0.18, rz: 0.13, cx: 0.09},
+  {y: 1, rx: 0, cx: 0.09}
+], {stepsPerSpan: 6, radialSegments: 36, creaseAngle: Math.PI / 3});
+```
+
+For a horn, root or fin, use `alongCurve` with `radius: t => [0.12 * (1 - t), 0.04 * (1 - t)]`. Set `twist: Math.PI / 2` to rotate the oval by a quarter turn. Use a profile function `(t, angle) => [x, y]` for a changing cross-section.
+
+### Share a surface with its ribs and edging
+
+Define one function for a flared leaf or a scalloped shade. Sample that same function along a seam for raised trim, or hold the angle fixed to run a vein up the surface. Changing the shape then moves the details with it.
+
+```js
+import * as THREE from 'three';
+import {ParametricGeometry} from 'three/addons/geometries/ParametricGeometry.js';
+import {solidifyGeometry, SolidSweepGeometry} from 'three-kit/extras';
+
+function canopy(u, v, p = new THREE.Vector3()) {
+  const a = 2 * Math.PI * u;
+  const r = 0.07 + 0.9 * v * v;
+  const y = 0.8 * (1 - (1 - v) ** 2) + 0.08 * v ** 3 * Math.cos(6 * a);
+  return p.set(r * Math.sin(a), y, r * Math.cos(a));
+}
+
+const sheet = new ParametricGeometry(canopy, 96, 32);
+const shell = solidifyGeometry(sheet, 0.012, {creaseAngle: Math.PI / 3});
+const rim = new THREE.CatmullRomCurve3(
+  Array.from({length: 96}, (_, i) => canopy(i / 96, 1)), true
+);
+const lip = SolidSweepGeometry.alongCurve(rim, {
+  radius: 0.014, steps: 144, closeLoop: true, creaseAngle: Math.PI / 3
+});
+```
+
+### Blend base shapes
+
+`new ManifoldEvaluator().smoothUnion(chest, neck, 0.08, {resolution: 48})` blends two closed static meshes. The radius sets the transition width in world units. The result is a new mesh with world-space vertices, smooth normals, box UVs and the first material of the first input. Pass `material` to choose another.
+
+The blend samples a distance field and rebuilds the surface. Resolution sets the approximate number of cells along the longest dimension, from 8 to 128 (default 40). Smaller features can disappear. Blend the large forms first, check the silhouette, then add veins, joints, surface detail and skinning. Use ordinary `union` to keep crisp edges and material groups.
+
+### Place details along a surface
+
+```js
+import {surfacePlacements} from 'three-kit/extras';
+
+const frames = surfacePlacements(body, 48, {
+  seed: 7, spacing: 0.04,
+  filter: (point, normal, uv) => point.y > 0,
+  direction: new THREE.Vector3(0, 1, 0)
+});
+const scales = new THREE.InstancedMesh(scaleGeometry, material, frames.length);
+frames.forEach((frame, i) => scales.setMatrixAt(i, frame));
+body.add(scales);
+```
+
+Each local `Matrix4` puts the origin on the rest surface and faces +Y along the normal. +Z follows the tangent projection of `direction`, a vector or a function of position, normal and UV. `weight` can name a nonnegative vertex attribute. Spacing measures straight-line distance between origins. If the requested count cannot fit within `maxAttempts` (default 40 times the count), the helper reports how many fit. Instances follow the parent transform. Skinning individual scales needs separate bindings.
+
+### Check the moving assembly
+
+```js
+import {checkPoseFit} from 'three-kit/extras';
+
+const issues = checkPoseFit(creature, [
+  [shoulder, collar],       // keep contact
+  [fin, shell, 0.015]       // leave at least this much clearance
+], {clip: swim, samples: 17, tolerance: 0.0001});
+```
+
+Pairs use mesh references or unique names. Use a third value of zero for parts allowed to separate. The helper samples the clip including both ends, or checks the current pose once when the clip is omitted. It measures closed meshes in world space, including bone and morph deformation. It returns an array of issues with the pair, time in seconds and `kind` (`gap`, `clearance` or `overlap`). Gaps report a lower bound. `tolerance` defaults to 0.00001 world units. `volumeTolerance` defaults to 1e-10 cubic units. Sampling can miss motion between frames. Increase `samples` near fast bends.
+
+Include the entire skeleton under the root for pose checks and `mirrorSubtree`. A mirrored rig has its own bones and inverse bind matrices. `solidifyGeometry` transfers skin weights and morph deltas onto the fitted geometry. Bind the resulting `SkinnedMesh` to the same skeleton and bind matrix as the body and drive matching morph influences.
+
 ## Compatibility
 
 - three.js `~0.187.0`. Minor releases of three.js can break the API, so the peer range is tight.
@@ -307,7 +397,7 @@ const paint = new THREE.MeshStandardMaterial({
 
 ## Source
 
-`extras.mjs` is exported unchanged (sha256 `b37c0354cdb3c1abc8d951f5b808883095fdb67be99ef070ee0173ba666f2f07`) from the project it was written in; fixes happen there and are re-exported here.
+`extras.mjs` is exported unchanged (sha256 `72dbddb571f1a2d752d171630af3e5d80bcde2cd146878ddd4c85baf251ae74d`) from the project it was written in; fixes happen there and are re-exported here.
 
 ## License
 

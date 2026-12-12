@@ -4,6 +4,9 @@
 // The gap it fills: three-bvh-csg splits triangles itself and does not promise a watertight (closed, manifold) result on coplanar or touching input; manifold-3d does.
 import * as THREE from 'three';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
+import {MeshSurfaceSampler} from 'three/addons/math/MeshSurfaceSampler.js';
+import {clone as cloneSkeleton} from 'three/addons/utils/SkeletonUtils.js';
+import {MeshBVH} from 'three-mesh-bvh';
 import Module from 'manifold-3d';
 
 const wasm = await Module();
@@ -601,6 +604,58 @@ export class ManifoldEvaluator {
     return this._evaluateChain(list[0], list.slice(1), ADDITION);
   }
 
+  // A field blend remeshes the surface. Do it on the base forms before rigging,
+  // fitting small details or painting UVs. Distances are in world units.
+  smoothUnion(a, b, radius, {resolution = 40, material = Array.isArray(a.material) ? a.material[0] : a.material} = {}) {
+    if (!Number.isFinite(radius) || radius <= 0) throw new Error('smoothUnion: radius must be positive and finite');
+    if (!Number.isInteger(resolution) || resolution < 8 || resolution > 128) throw new Error('smoothUnion: resolution must be an integer from 8 to 128');
+    const bounds = new THREE.Box3(), p = new THREE.Vector3();
+    const fields = [a, b].map(mesh => {
+      if (!mesh?.isMesh || mesh.isSkinnedMesh || mesh.isInstancedMesh || Object.keys(mesh.geometry.morphAttributes).length) {
+        throw new Error('smoothUnion: use closed static meshes before binding or adding morphs');
+      }
+      updateAncestors(mesh);
+      const {man} = toManifold(mesh, mesh.matrixWorld, ['position'], [3], 'smoothUnion input', false);
+      const g = new THREE.BufferGeometry();
+      try {
+        if (!(man.volume() > 0)) throw new Error('smoothUnion: expected an outward closed solid');
+        const data = man.getMesh();
+        g.setAttribute('position', new THREE.Float32BufferAttribute(data.vertProperties, 3));
+        g.setIndex(new THREE.Uint32BufferAttribute(data.triVerts, 1));
+      } finally { man.delete(); }
+      g.computeBoundingBox();
+      bounds.union(g.boundingBox);
+      const bvh = new MeshBVH(g), hit = {};
+      // The first boundary crossed by a ray from inside is an outward face.
+      const ray = new THREE.Ray(p, new THREE.Vector3(1, 0.37139, 0.15749).normalize());
+      return () => {
+        const d = bvh.closestPointToPoint(p, hit).distance;
+        if (!g.boundingBox.containsPoint(p)) return -d;
+        const crossing = bvh.raycastFirst(ray, THREE.DoubleSide);
+        return crossing && crossing.face.normal.dot(ray.direction) > 0 ? d : -d;
+      };
+    });
+    const size = bounds.getSize(new THREE.Vector3()), extent = Math.max(size.x, size.y, size.z);
+    if (!(extent > 0) || radius > extent) throw new Error('smoothUnion: use a blend radius no larger than the model');
+    const pitch = extent / resolution;
+    bounds.expandByScalar(radius / 4 + 2 * pitch);
+    const solid = Manifold.levelSet(([x, y, z]) => {
+      p.set(x, y, z);
+      const u = fields[0](), v = fields[1](), h = Math.max(radius - Math.abs(u - v), 0);
+      return Math.max(u, v) + h*h / (4 * radius);
+    }, {min: bounds.min.toArray(), max: bounds.max.toArray()}, pitch);
+    try {
+      if (solid.status() !== 'NoError' || solid.isEmpty()) throw new Error('smoothUnion: empty or invalid surface, increase resolution');
+      const gm = solid.getMesh(), geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.Float32BufferAttribute(gm.vertProperties, 3));
+      geometry.setIndex(gm.vertProperties.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(gm.triVerts, 1) : new THREE.Uint16BufferAttribute(gm.triVerts, 1));
+      geometry.computeVertexNormals();
+      projectBoxUV(geometry);
+      SOLIDS.add(geometry);
+      return new THREE.Mesh(geometry, material);
+    } finally { solid.delete(); }
+  }
+
   subtract(base, ...cutters) {
     if (!base) throw new Error('ManifoldEvaluator.subtract: requires a base mesh or brush.');
     const list = cutters.flat().filter(Boolean);
@@ -871,6 +926,37 @@ export class ManifoldEvaluator {
   }
 }
 
+// Shape-preserving cubic Hermite interpolation. Use actual spacing, and flatten
+// the tangent at extrema so a thin waist never overshoots to a negative radius.
+function interpolateStations(rows, steps) {
+  if (!Number.isInteger(steps) || steps < 1) throw new Error('stepsPerSpan must be a positive integer');
+  if (steps === 1) return rows;
+  const dy = rows.slice(1).map((s, i) => s.y - rows[i].y);
+  if (!dy.every(h => h * dy[0] > 0)) throw new Error('Interpolated stations need strictly increasing or decreasing y');
+  const result = [];
+  for (let i = 0; i < dy.length; i++) {
+    result.push(rows[i]);
+    for (let j = 1; j < steps; j++) result.push({y: rows[i].y + dy[i] * j / steps});
+  }
+  result.push(rows.at(-1));
+  for (const key of ['cx', 'cz', 'rx', 'rzF', 'rzB', 'n', 'rot']) {
+    const d = dy.map((h, i) => (rows[i + 1][key] - rows[i][key]) / h);
+    const slope = rows.map((_, i) => {
+      if (!i) return d[0];
+      if (i === d.length) return d.at(-1);
+      if (d[i - 1] * d[i] <= 0) return 0;
+      const a = 2 * dy[i] + dy[i - 1], b = dy[i] + 2 * dy[i - 1];
+      return (a + b) / (a / d[i - 1] + b / d[i]);
+    });
+    for (let i = 0; i < dy.length; i++) for (let j = 1; j < steps; j++) {
+      const t = j / steps, u = 1 - t;
+      result[i * steps + j][key] = u*u*(1+2*t)*rows[i][key] + t*t*(1+2*u)*rows[i+1][key]
+        + dy[i]*t*u*(u*slope[i] - t*slope[i+1]);
+    }
+  }
+  return result;
+}
+
 export class SolidSweepGeometry extends THREE.BufferGeometry {
   constructor(sections = [], options = {}) {
     const {
@@ -901,6 +987,10 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
     });
     const rows = closeLoop ? [...rings, rings[0].map(p => p.clone())] : rings;
     const R = rows.length;
+    const tips = rows.map(row => row.every(p => p.equals(row[0])));
+    if (tips.some((tip, i) => tip && (closeLoop || (i !== 0 && i !== R - 1))) || tips.every(Boolean)) {
+      throw new Error('SolidSweepGeometry: a point is only valid at the ends of a non-loop sweep with at least one full ring');
+    }
     const centroids = rows.map(r => {
       const c = new THREE.Vector3();
       for (const p of r) c.add(p);
@@ -932,6 +1022,9 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
       const rA = rows[i], rB = rows[i + 1];
       for (let j = 0; j < M; j++) {
         const a = i * cols + j, b = a + 1, c = (i + 1) * cols + j + 1, d = (i + 1) * cols + j;
+        // A collapsed ring has one tip position, with a UV per wedge and no cap.
+        if (tips[i]) { indices.push(a, c, d); continue; }
+        if (tips[i + 1]) { indices.push(a, b, d); continue; }
         if (axIdx >= 0) {
           const mid = 0.25 * (comp(rA[j], axIdx) + comp(rA[(j + 1) % M], axIdx) + comp(rB[(j + 1) % M], axIdx) + comp(rB[j], axIdx));
           if (mid < -1e-9) indices.push(a, b, c, a, c, d);
@@ -1016,8 +1109,8 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
     };
 
     if (!closeLoop) {
-      if (capStart) addCap(rows[0], true);
-      if (capEnd) addCap(rows[R - 1], false);
+      if (capStart && !tips[0]) addCap(rows[0], true);
+      if (capEnd && !tips[R - 1]) addCap(rows[R - 1], false);
     }
 
     this.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
@@ -1116,18 +1209,16 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
         }
       } else {
         const rv = typeof radius === 'function' ? radius(t) : radius;
-        const rx = Math.max(1e-6, Array.isArray(rv) ? rv[0] : rv);
-        const rz = Math.max(1e-6, Array.isArray(rv) ? rv[1] : rv);
+        const [rx, rz] = Array.isArray(rv) ? rv : [rv, rv];
+        if (typeof profile !== 'function' && (![rx, rz].every(x => Number.isFinite(x) && x >= 0) || (!rx !== !rz))) {
+          throw new Error('SolidSweepGeometry: use positive radii or zero for a pointed end');
+        }
+        const ca = Math.cos(tw), sa = Math.sin(tw);
         for (let j = 0; j < radialSegments; j++) {
-          const a = (j / radialSegments) * Math.PI * 2 + tw;
-          let lx, ly;
-          if (typeof profile === 'function') {
-            const out = profile(t, a);
-            lx = out.x ?? out[0]; ly = out.y ?? out[1];
-          } else {
-            lx = Math.cos(a) * rx; ly = Math.sin(a) * rz;
-          }
-          ring.push(new THREE.Vector3().copy(c).addScaledVector(ni, lx).addScaledVector(bi, ly));
+          const a = (j / radialSegments) * Math.PI * 2;
+          const pt = typeof profile === 'function' ? profile(t, a) : [Math.cos(a) * rx, Math.sin(a) * rz];
+          const x = pt.x ?? pt[0], y = pt.y ?? pt[1];
+          ring.push(new THREE.Vector3().copy(c).addScaledVector(ni, x * ca - y * sa).addScaledVector(bi, x * sa + y * ca));
         }
       }
       sections.push(ring);
@@ -1152,20 +1243,26 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
     }
     validateCreaseAngle(creaseAngle, 'SolidSweepGeometry.fromStations');
     const spow = (v, p) => Math.sign(v) * Math.pow(Math.abs(v), p);
-    const sections = stations.map((st, i) => {
-      if (!st || typeof st !== 'object' || !Number.isFinite(st.y) || !Number.isFinite(st.rx) || st.rx <= 0) {
+    const rows = stations.map((st, i) => {
+      const tip = st?.rx === 0 && (i === 0 || i === stations.length - 1);
+      if (!st || typeof st !== 'object' || !Number.isFinite(st.y) || !Number.isFinite(st.rx) || (st.rx <= 0 && !tip)) {
         const got = st && typeof st === 'object' ? `{${Object.keys(st).join(', ')}}` : String(st);
         throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite y and positive rx (expected {y, rx[, rz, rzF, rzB, n, cx, cz, rot]}; got ${got})`);
       }
       const cx = st.cx ?? 0, cz = st.cz ?? 0;
       const rx = st.rx, rzF = st.rzF ?? st.rz ?? st.rx, rzB = st.rzB ?? rzF;
       const nExp = st.n ?? 2.0, rot = st.rot ?? 0;
-      if (!Number.isFinite(rzF) || rzF <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite rzF/rz (got ${rzF})`);
-      if (!Number.isFinite(rzB) || rzB <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite rzB (got ${rzB})`);
+      if (tip ? rzF !== 0 || rzB !== 0 : ![rzF, rzB].every(v => Number.isFinite(v) && v > 0)) {
+        throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite rzF/rz and rzB, or zero depth at a point`);
+      }
       if (!Number.isFinite(cx) || !Number.isFinite(cz)) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite cx/cz (got ${cx}, ${cz})`);
       if (!Number.isFinite(rot)) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires finite rot (got ${rot})`);
       if (!Number.isFinite(nExp) || nExp <= 0) throw new Error(`SolidSweepGeometry.fromStations: station[${i}] requires positive finite n (got ${nExp})`);
-      const p = 2 / nExp, cos = Math.cos(rot), sin = Math.sin(rot);
+      return {y: st.y, rx, rzF, rzB, cx, cz, n: nExp, rot};
+    });
+    const sections = interpolateStations(rows, options.stepsPerSpan ?? 1).map(st => {
+      const {rx, rzF, rzB, cx, cz, n, rot} = st;
+      const p = 2 / n, cos = Math.cos(rot), sin = Math.sin(rot);
       const ring = [];
       for (let j = 0; j < radialSegments; j++) {
         const a = (j / radialSegments) * Math.PI * 2;
@@ -1179,6 +1276,72 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
     const sym = symmetricAxis === 'auto' ? (stations.every(s => !s.cx && !s.rot) ? 'x' : null) : symmetricAxis;
     return new SolidSweepGeometry(sections, {capStart, capEnd, closeLoop: false, swapUv, symmetricAxis: sym, creaseAngle});
   }
+}
+
+// Carry deformation data through cut faces. Bone numbers are categorical:
+// interpolate influences by bone, never by column in the four-weight tuple.
+function transferDeformation(source, target, origin) {
+  const {skinIndex, skinWeight} = source.attributes;
+  const count = target.attributes.position.count;
+  const ids = new Uint32Array(count * 3), weights = new Float32Array(count * 3);
+  if (origin) {
+    for (let i = 0; i < count; i++) { ids[i * 3] = origin.getX(i); weights[i * 3] = 1; }
+  } else {
+    // Project both walls onto the undeformed support. Sampling the inflated
+    // shell would bias the two weights differently near bevels and end caps.
+    const support = new THREE.BufferGeometry();
+    support.setAttribute('position', source.attributes.position);
+    support.setIndex(source.index);
+    const tree = new MeshBVH(support, {indirect: true}), tri = new THREE.Triangle();
+    const p = new THREE.Vector3(), bary = new THREE.Vector3(), hit = {};
+    for (let i = 0; i < count; i++) {
+      tree.closestPointToPoint(p.fromBufferAttribute(target.attributes.position, i), hit);
+      const indices = [0, 1, 2].map(k => support.index ? support.index.getX(3 * hit.faceIndex + k) : 3 * hit.faceIndex + k);
+      tri.setFromAttributeAndIndices(support.attributes.position, ...indices);
+      if (!tri.getBarycoord(hit.point, bary)) throw new Error('solidifyGeometry: degenerate support triangle');
+      for (let k = 0; k < 3; k++) {
+        ids[3*i+k] = indices[k];
+        weights[3*i+k] = Math.max(0, bary.getComponent(k));
+      }
+    }
+  }
+  if (skinIndex || skinWeight) {
+    if (skinIndex?.itemSize !== 4 || skinWeight?.itemSize !== 4) throw new Error('solidifyGeometry: expected four skin indices and weights per vertex');
+    const indices = new Uint16Array(count * 4), values = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      const byBone = new Map();
+      for (let j = i * 3; j < i * 3 + 3; j++) for (let k = 0; k < 4; k++) {
+        const bone = skinIndex.getComponent(ids[j], k), w = weights[j] * skinWeight.getComponent(ids[j], k);
+        if (w > 0) byBone.set(bone, (byBone.get(bone) || 0) + w);
+      }
+      const top = [...byBone].sort((a, b) => b[1] - a[1]).slice(0, 4);
+      const sum = top.reduce((total, pair) => total + pair[1], 0);
+      if (!(sum > 0)) throw new Error('solidifyGeometry: vertex has no bone influences');
+      top.forEach(([bone, w], k) => { indices[i*4+k] = bone; values[i*4+k] = w / sum; });
+    }
+    target.setAttribute('skinIndex', new THREE.BufferAttribute(indices, 4));
+    target.setAttribute('skinWeight', new THREE.BufferAttribute(values, 4));
+  }
+  target.morphTargetsRelative = source.morphTargetsRelative;
+  for (const [key, list] of Object.entries(source.morphAttributes)) {
+    const base = source.attributes[key], dst = target.attributes[key];
+    target.morphAttributes[key] = list.map(attr => {
+      const size = attr.itemSize, values = new Float32Array(count * size);
+      for (let i = 0; i < count; i++) for (let k = 0; k < size; k++) {
+        // Absolute targets inherit the new layer's rest position and normal.
+        const delta = !source.morphTargetsRelative && base && dst && k < dst.itemSize;
+        let value = delta ? dst.getComponent(i, k) : 0;
+        for (let j = 3*i; j < 3*i+3; j++) {
+          value += weights[j] * (attr.getComponent(ids[j], k) - (delta ? base.getComponent(ids[j], k) : 0));
+        }
+        values[i*size+k] = value;
+      }
+      const mapped = new THREE.BufferAttribute(values, size);
+      mapped.name = attr.name;
+      return mapped;
+    });
+  }
+  return target;
 }
 
 export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
@@ -1263,6 +1426,8 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
 
   const uvAttr = geometry.attributes.uv;
   const outPos = [], outUv = [], outIdx = [];
+  const deform = geometry.attributes.skinIndex || geometry.attributes.skinWeight || Object.keys(geometry.morphAttributes).length;
+  const sources = deform && !region ? Array.from({length: 2*n}, (_, i) => i % n) : null;
   const pushVertex = (x, y, z, u, v) => {
     const idxOut = outPos.length / 3;
     outPos.push(x, y, z);
@@ -1299,6 +1464,7 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
     const ruO = pushVertex(outPos[uo * 3], outPos[uo * 3 + 1], outPos[uo * 3 + 2], u0[0], u0[1]);
     const ruI = pushVertex(outPos[ui * 3], outPos[ui * 3 + 1], outPos[ui * 3 + 2], u0[0], Math.max(0, u0[1] - 0.05));
     const rvI = pushVertex(outPos[vi * 3], outPos[vi * 3 + 1], outPos[vi * 3 + 2], v0[0], Math.max(0, v0[1] - 0.05));
+    sources?.push(e.iv, e.iu, e.iu, e.iv);
     outIdx.push(rvO, ruO, ruI, rvO, ruI, rvI);
   }
 
@@ -1308,8 +1474,11 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   if (signedVolumeOf(res.attributes.position, outIdx) < 0) flipTriangleWinding(outIdx);
   const vertCount = outPos.length / 3;
   res.setIndex(vertCount > 65535 ? new THREE.Uint32BufferAttribute(outIdx, 1) : new THREE.Uint16BufferAttribute(outIdx, 1));
+  if (sources) res.setAttribute('_source', new THREE.Uint32BufferAttribute(sources, 1));
   res = applyCreasedNormals(res, creaseAngle);
-  if (!region) return res;
+  const origin = res.attributes._source;
+  if (sources) res.deleteAttribute('_source');
+  if (!region) return deform ? transferDeformation(geometry, res, origin) : res;
 
   // Cut AFTER offsetting the complete surface. Adjacent layers then use the very same
   // points and normals along their shared skin, even when their outlines differ.
@@ -1324,7 +1493,7 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   ev.simplifyTolerance = 0;
   const layer = ev.intersect(new THREE.Mesh(res), new THREE.Mesh(mask)).geometry;
   if (!layer.index.count) throw new Error('solidifyGeometry: region misses the layer. Extend it through the surface in local coordinates.');
-  return layer;
+  return deform ? transferDeformation(geometry, layer) : layer;
 }
 
 export function projectBoxUV(geometry, options = {}) {
@@ -1480,10 +1649,28 @@ export function symmetrizeMesh(mesh, options = {}) {
   }
 }
 
+// The three.js skeleton clone resolves bones inside its root. Catch a partial
+// armature before it could leave a clone bound to missing or original bones.
+function cloneRig(root) {
+  const members = new Set();
+  root.traverse(o => members.add(o));
+  for (const mesh of members) {
+    if (!mesh.isSkinnedMesh) continue;
+    if (!mesh.skeleton || mesh.skeleton.bones.some(bone => !members.has(bone))) {
+      throw new Error('Include the full skeleton under the root when cloning a skinned mesh');
+    }
+  }
+  const clone = cloneSkeleton(root);
+  clone.traverse(o => {
+    if (o.isSkinnedMesh) o.skeleton.boneInverses = o.skeleton.boneInverses.map(m => m.clone());
+  });
+  return clone;
+}
+
 export function mirrorSubtree(object, options = {}) {
   const {axis = 'x', pairs = ['_L', '_R']} = options;
   if (!['x', 'y', 'z'].includes(axis)) throw new Error(`mirrorSubtree: axis must be 'x', 'y', or 'z' (got '${axis}')`);
-  const cloned = object.clone(true);
+  const cloned = cloneRig(object);
   if (cloned.matrixAutoUpdate) cloned.updateMatrix();
   const ref = new THREE.Matrix4().makeScale(axis === 'x' ? -1 : 1, axis === 'y' ? -1 : 1, axis === 'z' ? -1 : 1);
   cloned.matrix.premultiply(ref);
@@ -1499,6 +1686,146 @@ export function mirrorSubtree(object, options = {}) {
     });
   }
   return cloned;
+}
+
+// Local transforms ready for mesh.add(child) or InstancedMesh.setMatrixAt.
+// Orient +Y outwards and project +Z along the requested growth direction.
+export function surfacePlacements(mesh, count, options = {}) {
+  const {seed = 0, spacing = 0, direction = new THREE.Vector3(0, 0, 1), filter,
+    weight, maxAttempts = count * 40} = options;
+  if (!mesh?.isMesh || mesh.isInstancedMesh || !Number.isInteger(count) || count < 0 ||
+    !Number.isInteger(seed) || !Number.isFinite(spacing) || spacing < 0 ||
+    !Number.isInteger(maxAttempts) || maxAttempts < count) throw new Error('surfacePlacements: invalid mesh, count, seed, spacing or maxAttempts');
+  if (!count) return [];
+  const sampler = new MeshSurfaceSampler(mesh);
+  if (weight) {
+    const attr = mesh.geometry.getAttribute(weight);
+    if (!attr) throw new Error('surfacePlacements: missing weight attribute ' + weight);
+    for (let i = 0; i < attr.count; i++) if (!(attr.getX(i) >= 0)) throw new Error('surfacePlacements: negative or invalid weight');
+    sampler.setWeightAttribute(weight);
+  }
+  let state = seed >>> 0;
+  sampler.setRandomGenerator(() => {
+    state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+    return state / 4294967296;
+  }).build();
+  const area = sampler.distribution.at(-1);
+  if (!Number.isFinite(area) || area <= 0) throw new Error('surfacePlacements: empty sampling area');
+  const placements = [], cells = new Map();
+  const cellKey = (x, y, z) => x + ',' + y + ',' + z;
+  function crowded(position) {
+    const [x, y, z] = position.toArray().map(t => Math.floor(t / spacing));
+    if (![x, y, z].every(v => Math.abs(v) < Number.MAX_SAFE_INTEGER - 1)) throw new Error('surfacePlacements: spacing too small for mesh coordinates');
+    for (let i = x-1; i <= x+1; i++) for (let j = y-1; j <= y+1; j++) for (let k = z-1; k <= z+1; k++) {
+      const points = cells.get(cellKey(i, j, k));
+      if (points?.some(p => p.distanceToSquared(position) < spacing * spacing)) return true;
+    }
+    const key = cellKey(x, y, z);
+    if (!cells.has(key)) cells.set(key, []);
+    cells.get(key).push(position);
+    return false;
+  }
+  for (let attempt = 0; attempt < maxAttempts && placements.length < count; attempt++) {
+    const p = new THREE.Vector3(), n = new THREE.Vector3(), uv = new THREE.Vector2();
+    sampler.sample(p, n, undefined, uv);
+    if (!n.lengthSq() || (filter && !filter(p, n, uv)) || (spacing && crowded(p))) continue;
+    const axis = typeof direction === 'function' ? direction(p, n, uv) : direction;
+    if (!axis?.isVector3 || !Number.isFinite(axis.lengthSq())) throw new Error('surfacePlacements: direction must provide a finite Vector3');
+    const x = new THREE.Vector3().crossVectors(n, axis);
+    if (x.lengthSq() < 1e-12) x.crossVectors(n, Math.abs(n.x) < 0.9 ? new THREE.Vector3(1,0,0) : new THREE.Vector3(0,1,0));
+    x.normalize();
+    const z = new THREE.Vector3().crossVectors(x, n);
+    placements.push(new THREE.Matrix4().makeBasis(x, n, z).setPosition(p));
+  }
+  if (placements.length < count) throw new Error('surfacePlacements: placed ' + placements.length + ' of ' + count + ', check spacing, mask or maxAttempts');
+  return placements;
+}
+
+// Check just the named interfaces. Evaluate on an isolated rig so posing it
+// cannot leave the source model or a live mixer in a different state.
+export function checkPoseFit(root, pairs, options = {}) {
+  const {clip, samples = 9, tolerance = 1e-5, volumeTolerance = 1e-10} = options;
+  if (!Array.isArray(pairs) || !pairs.length || !Number.isInteger(samples) || samples < 2 ||
+      ![tolerance, volumeTolerance].every(v => Number.isFinite(v) && v >= 0)) throw new Error('checkPoseFit: invalid pairs, samples or tolerance');
+  const copy = cloneRig(root), refs = new Map(), byName = new Map();
+  function mapObjects(src, dst) {
+    refs.set(src, dst);
+    // Clips may target a UUID instead of a name. The temporary copy has its
+    // own scene and mixer, and must not share animated materials either.
+    dst.uuid = src.uuid;
+    if (clip && src.material) dst.material = Array.isArray(src.material) ? src.material.map(m => m.clone()) : src.material.clone();
+    if (src.name) byName.set(src.name, byName.has(src.name) ? null : dst);
+    src.children.forEach((child, i) => mapObjects(child, dst.children[i]));
+  }
+  mapObjects(root, copy);
+  const resolve = key => {
+    const mesh = typeof key === 'string' ? byName.get(key) : refs.get(key);
+    if (!mesh?.isMesh || mesh.isInstancedMesh) throw new Error('checkPoseFit: expected a mesh or unique mesh name inside root');
+    return mesh;
+  };
+  const tests = pairs.map(([a, b, clearance]) => {
+    const left = resolve(a), right = resolve(b);
+    if (left === right || (clearance !== undefined && !(Number.isFinite(clearance) && clearance >= 0))) throw new Error('checkPoseFit: invalid pair or clearance');
+    return [left, right, clearance];
+  });
+  const parent = new THREE.Group();
+  if (root.parent) {
+    root.parent.updateWorldMatrix(true, false);
+    parent.matrixAutoUpdate = false;
+    parent.matrix.copy(root.parent.matrixWorld);
+  }
+  parent.add(copy);
+  const mixer = new THREE.AnimationMixer(copy);
+  if (clip) {
+    if (!Number.isFinite(clip.duration) || clip.duration < 0) throw new Error('checkPoseFit: invalid clip duration');
+    for (const track of clip.tracks) {
+      const {nodeName} = THREE.PropertyBinding.parseTrackName(track.name);
+      if (!THREE.PropertyBinding.findNode(copy, nodeName)) throw new Error('checkPoseFit: unresolved clip track ' + track.name);
+    }
+    const action = mixer.clipAction(clip);
+    action.setLoop(THREE.LoopOnce, 1).play();
+    action.clampWhenFinished = true;
+  }
+  const issues = [], frames = clip ? samples : 1;
+  for (let i = 0; i < frames; i++) {
+    const time = clip ? clip.duration * i / (frames - 1) : 0;
+    if (clip) mixer.setTime(time);
+    parent.updateMatrixWorld(true);
+    const solids = new Map();
+    function solid(mesh) {
+      if (solids.has(mesh)) return solids.get(mesh);
+      const g = mesh.geometry, p = new THREE.Vector3();
+      const posed = new THREE.BufferGeometry(), pos = new THREE.Float32BufferAttribute(new Float32Array(3 * g.attributes.position.count), 3);
+      for (let k = 0; k < pos.count; k++) {
+        mesh.getVertexPosition(k, p);
+        pos.setXYZ(k, p.x, p.y, p.z);
+      }
+      posed.setAttribute('position', pos);
+      posed.setIndex(g.index);
+      const {man} = toManifold({geometry: posed}, mesh.matrixWorld, ['position'], [3], mesh.name || 'pose', false);
+      solids.set(mesh, man);
+      if (!(man.volume() > 0)) throw new Error('checkPoseFit: expected outward, closed solids at time ' + time);
+      return man;
+    }
+    try {
+      for (const [a, b, clearance] of tests) {
+        const l = solid(a), r = solid(b), overlap = l.intersect(r);
+        let volume;
+        try {
+          if (overlap.status() !== 'NoError') throw new Error('checkPoseFit: invalid intersection at time ' + time);
+          volume = overlap.volume();
+        } finally { overlap.delete(); }
+        const pair = [a.name, b.name];
+        if (volume > volumeTolerance) issues.push({pair, time, kind: 'overlap', volume});
+        else {
+          const gap = l.minGap(r, Math.max(tolerance * 2, clearance ?? 0, 1e-8));
+          if (clearance === undefined && gap > tolerance) issues.push({pair, time, kind: 'gap', gapAtLeast: gap});
+          if (clearance !== undefined && gap + tolerance < clearance) issues.push({pair, time, kind: 'clearance', gap});
+        }
+      }
+    } finally { for (const man of solids.values()) man.delete(); }
+  }
+  return issues;
 }
 
 export function bevelMesh(mesh, radius, options = {}) {

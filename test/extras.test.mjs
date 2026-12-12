@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, surfaceMaps, tileNoise, mergeByMaterial} from 'three-kit/extras';
+import {ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements} from 'three-kit/extras';
 
 // closed = every edge (by welded position) is shared by exactly two triangles
 const closed = g => {
@@ -17,8 +17,8 @@ const closed = g => {
 };
 const box = (w, h, d, x = 0) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial()); m.position.x = x; m.updateMatrixWorld(true); return m; };
 
-test('all ten names are exported', () => {
-  for (const f of [ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, surfaceMaps, tileNoise, mergeByMaterial]) assert.equal(typeof f, 'function');
+test('all twelve names are exported', () => {
+  for (const f of [ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements]) assert.equal(typeof f, 'function');
 });
 test('ManifoldEvaluator subtract is watertight', () => {
   const r = new ManifoldEvaluator().subtract(box(1, 1, 1), box(0.4, 2, 0.4));
@@ -166,4 +166,152 @@ test('joining respects draw ranges, per-mesh shadows and mirrored tangent handed
   const caster = root.children.find(m => m.castShadow);
   assert.equal(caster.geometry.index.count, 6);
   assert.equal(caster.geometry.attributes.tangent.getW(0), -a.geometry.attributes.tangent.getW(a.geometry.index.getX(6)));
+});
+
+test('a quarter turn rotates both ellipse and custom sweep axes', () => {
+  const line = new THREE.LineCurve3(new THREE.Vector3(), new THREE.Vector3(0, 0, 2));
+  for (const profile of [null, (t, a) => [0.4*Math.cos(a), 0.1*Math.sin(a)]]) {
+    const g = SolidSweepGeometry.alongCurve(line, {profile, radius: [0.4, 0.1], up: [1, 0, 0], twist: Math.PI/2, radialSegments: 24});
+    const tip = new THREE.Box3().setFromPoints(g.parameters.sections.at(-1));
+    assert.ok(Math.abs(tip.max.x - 0.1) < 1e-7 && Math.abs(tip.max.y - 0.4) < 1e-7);
+    assert.ok(closed(g));
+  }
+});
+
+test('lofts interpolate uneven stations without overshooting or pinching the waist', () => {
+  const stations = [{y: 0, rx: 0}, {y: 0.2, rx: 0.7}, {y: 0.9, rx: 0.08}, {y: 2, rx: 0.3}, {y: 3, rx: 0}];
+  const g = SolidSweepGeometry.fromStations(stations, {stepsPerSpan: 8, creaseAngle: Math.PI / 4});
+  assert.equal(g.parameters.sections.length, 33);
+  for (let i = 0; i < 32; i++) {
+    const j = Math.floor(i/8), r = g.parameters.sections[i][0].z, ends = [stations[j].rx, stations[j+1].rx];
+    assert.ok(r >= Math.min(...ends) && r <= Math.max(...ends));
+  }
+  assert.ok(closed(g));
+  assert.throws(() => SolidSweepGeometry.fromStations(stations, {stepsPerSpan: 0}), /stepsPerSpan/);
+  assert.throws(() => SolidSweepGeometry.fromStations([stations[1], stations[1]], {stepsPerSpan: 3}), /strictly/);
+});
+
+test('pointed sweeps close with a fan and no zero-area faces', () => {
+  const line = new THREE.LineCurve3(new THREE.Vector3(), new THREE.Vector3(0, 1, 0));
+  const g = SolidSweepGeometry.alongCurve(line, {radius: t => 0.25 * (1 - t)});
+  assert.ok(closed(g));
+  const p = g.attributes.position, tri = new THREE.Triangle();
+  for (let i = 0; i < g.index.count; i += 3) {
+    tri.setFromAttributeAndIndices(p, ...g.index.array.slice(i, i+3));
+    assert.ok(tri.getArea() > 0);
+  }
+  assert.ok(g.parameters.sections.at(-1).every(v => v.equals(line.v2)));
+  assert.throws(() => SolidSweepGeometry.alongCurve(line, {radius: t => Math.abs(t - 0.5)}), /point/);
+});
+
+test('smoothUnion fills the crease, respects parent transforms and closes the mesh', () => {
+  const a = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 24)), b = a.clone();
+  const root = new THREE.Group();
+  root.add(a, b); root.position.x = 2;
+  a.position.x = -0.5; b.position.x = 0.5;
+  const ev = new ManifoldEvaluator();
+  const result = ev.smoothUnion(a, b, 0.5, {resolution: 24});
+  assert.ok(closed(result.geometry));
+  const ray = new THREE.Raycaster(new THREE.Vector3(2, 2, 0.01), new THREE.Vector3(0, -1, 0));
+  const hit = ray.intersectObject(result)[0].point;
+  assert.ok(hit.y > 0.96 && hit.y < 1.04);
+  assert.equal(a.position.x, -0.5);
+  assert.equal(result.material, a.material);
+  assert.throws(() => ev.smoothUnion(a,b,-1), /radius/);
+  assert.throws(() => ev.smoothUnion(a,b,0.1,{resolution: 1000}), /resolution/);
+});
+
+test('surface placements are seeded, spaced, filtered and face outwards', () => {
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(1, 36, 24));
+  mesh.geometry.setAttribute('color', mesh.geometry.attributes.normal.clone());
+  const opts = {seed: 3, spacing: 0.18, filter: p => p.y > 0};
+  const matrices = surfacePlacements(mesh, 40, opts);
+  assert.deepEqual(matrices, surfacePlacements(mesh, 40, opts));
+  const points = matrices.map(m => new THREE.Vector3().setFromMatrixPosition(m));
+  matrices.forEach((m,i) => {
+    assert.ok(points[i].y > 0);
+    assert.ok(new THREE.Vector3(0,1,0).transformDirection(m).dot(points[i]) > 0.99);
+    for (let j = 0; j < i; j++) assert.ok(points[i].distanceTo(points[j]) >= 0.18);
+  });
+  assert.throws(() => surfacePlacements(mesh, 2, {spacing: 3}), /placed 1/);
+});
+
+function bindTestSkin(geometry) {
+  const p = geometry.attributes.position, ids = [], weights = [];
+  for (let i = 0; i < p.count; i++) {
+    ids.push(p.getY(i) > 0 ? 1 : 0, 0, 0, 0); weights.push(1, 0, 0, 0);
+  }
+  geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(ids, 4));
+  geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(weights, 4));
+  const skin = new THREE.SkinnedMesh(geometry);
+  const bones = [new THREE.Bone(), new THREE.Bone()];
+  bones[0].name = 'base_L'; bones[1].name = 'tip_L';
+  skin.add(...bones); skin.bind(new THREE.Skeleton(bones));
+  return skin;
+}
+
+test('fitted cuts interpolate by bone id, carry morph deltas and preserve unmoved vertices', () => {
+  const g = new THREE.CylinderGeometry(0.5, 0.5, 2, 32);
+  bindTestSkin(g);
+  const morph = g.attributes.position.clone().applyMatrix4(new THREE.Matrix4().makeTranslation(0.1,0,0));
+  morph.name = 'lift'; g.morphAttributes.position = [morph];
+  const layer = solidifyGeometry(g, 0.02, {region: new THREE.BoxGeometry(2, 0.4, 2)});
+  const {position, skinIndex, skinWeight} = layer.attributes;
+  assert.equal(layer.morphAttributes.position[0].name, 'lift');
+  for (let i = 0; i < position.count; i++) {
+    const w = skinIndex.getX(i) === 1 ? skinWeight.getX(i) : skinWeight.getY(i);
+    assert.ok(Math.abs(w - (position.getY(i) + 1) / 2) < 1e-5);
+    assert.ok(Math.abs(skinWeight.getX(i) + skinWeight.getY(i) - 1) < 1e-6);
+    assert.ok(Math.abs(layer.morphAttributes.position[0].getX(i) - position.getX(i) - 0.1) < 1e-6);
+  }
+  const sheet = new THREE.PlaneGeometry();
+  bindTestSkin(sheet);
+  sheet.morphTargetsRelative = true;
+  sheet.morphAttributes.position = [new THREE.Float32BufferAttribute(new Array(12).fill(0.2), 3)];
+  const thick = solidifyGeometry(sheet, 0.02);
+  assert.equal(thick.attributes.skinIndex.count, thick.attributes.position.count);
+  assert.ok(thick.morphTargetsRelative && thick.morphAttributes.position[0].array.every(v => Math.abs(v - 0.2) < 1e-6));
+});
+
+test('mirrored limbs have independent bones, inverse matrices and deformations', () => {
+  const arm = bindTestSkin(new THREE.BoxGeometry()), reflected = mirrorSubtree(arm);
+  const bone = reflected.skeleton.bones[1];
+  assert.equal(bone, reflected.getObjectByName('tip_R'));
+  assert.notEqual(arm.skeleton.boneInverses[1], reflected.skeleton.boneInverses[1]);
+  bone.position.x = 1;
+  reflected.updateMatrixWorld(true);
+  assert.equal(arm.skeleton.bones[1].position.x, 0);
+  const v = reflected.getVertexPosition(0, new THREE.Vector3()).applyMatrix4(reflected.matrixWorld);
+  assert.ok(Math.abs(v.x + 1.5) < 1e-6);
+  arm.remove(arm.skeleton.bones[0]);
+  assert.throws(() => mirrorSubtree(arm), /full skeleton/);
+});
+
+test('pose checking detects a mid-clip gap and an overlap without moving the source', () => {
+  const root = new THREE.Group(), a = box(1,1,1), b = box(1,1,1,1);
+  a.name = 'base'; b.name = 'lid'; root.add(a,b);
+  const clip = new THREE.AnimationClip('open', 1, [new THREE.NumberKeyframeTrack('lid.position[x]', [0,0.5,1], [1,1.3,0.9])]);
+  const issues = checkPoseFit(root, [['base', 'lid']], {clip, samples: 3});
+  assert.deepEqual(issues.map(i => [i.time, i.kind]), [[0.5,'gap'], [1,'overlap']]);
+  assert.equal(b.position.x, 1);
+  assert.deepEqual(checkPoseFit(root, [[a,b]]), []);
+  assert.equal(checkPoseFit(root, [[a,b,0.1]])[0].kind, 'clearance');
+  assert.throws(() => checkPoseFit(root, [[a,'missing']]), /unique mesh/);
+  const renamed = clip.clone();
+  renamed.tracks[0].name = b.uuid + '.position[x]';
+  assert.deepEqual(checkPoseFit(root, [[a,b]], {clip: renamed, samples: 3}), issues);
+  renamed.tracks[0].name = 'missing.position[x]';
+  assert.throws(() => checkPoseFit(root, [[a,b]], {clip: renamed}), /unresolved clip/);
+});
+
+test('pose checking evaluates skinned and morphed geometry', () => {
+  const root = new THREE.Group(), mesh = bindTestSkin(new THREE.BoxGeometry()), other = box(1,1,1,1);
+  root.add(mesh, other);
+  const clip = new THREE.AnimationClip('bend', 1, [new THREE.NumberKeyframeTrack('tip_L.position[x]', [0,1], [0,0.25])]);
+  assert.equal(checkPoseFit(root, [[mesh,other]], {clip, samples: 2})[0].kind, 'overlap');
+  assert.equal(mesh.skeleton.bones[1].position.x, 0);
+  other.geometry.morphAttributes.position = [other.geometry.attributes.position.clone().applyMatrix4(new THREE.Matrix4().makeTranslation(0.2,0,0))];
+  other.updateMorphTargets();
+  other.morphTargetInfluences[0] = 1;
+  assert.equal(checkPoseFit(root, [[mesh, other]])[0].kind, 'gap');
 });
