@@ -11,6 +11,7 @@
   "files": [
     "extras.mjs",
     "README.md",
+    "NATURALNESS.md",
     "LICENSE"
   ],
   "engines": {

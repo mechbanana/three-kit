@@ -18,6 +18,8 @@ Both radios use the [same 44 parts](examples/radio.mjs), materials, camera and l
 
 </details>
 
+[Modeling guide](NATURALNESS.md) · Build a curved shell, fit two layers of trim and finish the surface with a gradient. The guide also covers organic forms, glass, transparency and checks for moving parts.
+
 ## Install
 
 ```sh
