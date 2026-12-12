@@ -68,7 +68,8 @@ The kit leaves Three.js bindings and prototypes unchanged. The examples below as
 | [`projectBoxUV`](#projectboxuv) | give a solid clean box-projected UVs |
 | [`symmetrizeMesh`](#symmetrizemesh) | mirror one half of a mesh into a closed symmetric solid |
 | [`mirrorSubtree`](#mirrorsubtree) | mirror a whole hierarchy and swap its `_L` and `_R` names |
-| `surfaceMaps(sample, {tile, size, name})` | make `MeshStandardMaterial` colour, roughness-metalness and normal maps from one function of `(u, v)` |
+| `colorRamp(stops, {space})` | sample a gradient at any position, for a texture or vertex colors |
+| `surfaceMaps(sample, {tile, size, name, wrapS, wrapT})` | make base color, opacity, emissive, roughness-metalness and normal maps in one pass |
 | `tileNoise(u, v, cells, {seed, octaves})` | noise that wraps with the tile, so there is no seam |
 | `mergeByMaterial(root, {keep})` | join a model into one mesh per material, keeping the nodes that must stay apart |
 
@@ -285,7 +286,7 @@ scene.add(armL, armR);
 
 ## Procedural surfaces
 
-`surfaceMaps(sample, options)` calls the sampler once per texel, at the centre of the pixel. Return the same fields at every point. Choose any combination of `color`, `roughness`, `metalness` and `height`. Heights and the physical tile size use the same units. Both `size` and `tile` accept a number or a pair. Use `tileNoise` for repeatable noise that wraps at tile edges.
+`surfaceMaps(sample, options)` calls the sampler once per texel, at the centre of the pixel. Return the same fields at every point. Choose any combination of `color`, `alpha`, `emissive`, `roughness`, `metalness` and `height`. Heights and the physical tile size use the same units. Both `size` and `tile` accept a number or a pair. Use `tileNoise` for repeatable noise that wraps at tile edges.
 
 ```js
 import {surfaceMaps, tileNoise} from 'three-kit/extras';
@@ -298,6 +299,31 @@ const paint = new THREE.MeshStandardMaterial({
   }, {size: 512, tile: 0.25})
 });
 ```
+
+### Gradients, glow and transparency
+
+For a petal with a warm throat and a translucent rim, let the surface's V coordinate follow the growth direction. Clamp that axis so the two ends never bleed into each other. U can still repeat around the rim.
+
+```js
+import * as THREE from 'three';
+import {colorRamp, surfaceMaps} from 'three-kit/extras';
+
+const tint = colorRamp([[0, '#ffbf62'], [0.7, '#fdb898'], [1, '#985384']]);
+const petal = new THREE.MeshStandardMaterial({
+  ...surfaceMaps((u, v) => ({
+    color: tint(v),
+    alpha: 1 - 0.3 * v * v,
+    emissive: new THREE.Color('#ff8034').multiplyScalar(1 - v)
+  }), {size: [256, 512], wrapT: THREE.ClampToEdgeWrapping}),
+  emissiveIntensity: 0.35
+});
+```
+
+`colorRamp` takes at least two strictly increasing positions and clamps outside them. The default interpolation is linear light. Pass `{space: THREE.SRGBColorSpace}` for sRGB interpolation. Both return a working-space `THREE.Color`. Reuse a target with `tint(v, target)` in a hot loop. You can also use the result for vertex colors. `solidifyGeometry` carries RGB and RGBA attributes onto rims and interpolates them on cut faces. Enable `vertexColors` on the material and `transparent` for a blended vertex fade.
+
+`surfaceMaps` stores color and emission as sRGB textures. Numeric tones from 0 to 1 are grayscale. Alpha uses linear coverage in the base map, so it travels through GLB export. When any pixel is translucent, the returned parameters enable `transparent`. For crisp holes use `transparent: false, alphaTest: 0.5` after the spread. A mask alone gives a white map that you can tint. Set `emissiveIntensity` for the glow strength.
+
+For glass, start with `new THREE.MeshPhysicalMaterial({transmission: 0.95, roughness: 0.08, thickness: 0.01, ior: 1.46})` and a lit environment. Keep opacity at 1. Check both sides against light and dark backgrounds in your target viewer. Glass depends on renderer support for transmission. Blended surfaces can sort incorrectly where they intersect.
 
 ## Merging static parts
 
@@ -397,7 +423,7 @@ Include the entire skeleton under the root for pose checks and `mirrorSubtree`. 
 
 ## Source
 
-`extras.mjs` is exported unchanged (sha256 `72dbddb571f1a2d752d171630af3e5d80bcde2cd146878ddd4c85baf251ae74d`) from the project it was written in; fixes happen there and are re-exported here.
+`extras.mjs` is exported unchanged (sha256 `ce96317aed43a9366698356e1cd3d9d2eef522298ce3efcfe58cb6812a40d2ad`) from the project it was written in; fixes happen there and are re-exported here.
 
 ## License
 

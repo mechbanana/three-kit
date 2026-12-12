@@ -1278,9 +1278,9 @@ export class SolidSweepGeometry extends THREE.BufferGeometry {
   }
 }
 
-// Carry deformation data through cut faces. Bone numbers are categorical:
+// Carry colors and deformation data through cut faces. Bone numbers are categorical:
 // interpolate influences by bone, never by column in the four-weight tuple.
-function transferDeformation(source, target, origin) {
+function transferSurfaceData(source, target, origin) {
   const {skinIndex, skinWeight} = source.attributes;
   const count = target.attributes.position.count;
   const ids = new Uint32Array(count * 3), weights = new Float32Array(count * 3);
@@ -1322,24 +1322,25 @@ function transferDeformation(source, target, origin) {
     target.setAttribute('skinIndex', new THREE.BufferAttribute(indices, 4));
     target.setAttribute('skinWeight', new THREE.BufferAttribute(values, 4));
   }
+  const interpolate = (attr, base, dst) => {
+    const size = attr.itemSize, values = new Float32Array(count * size);
+    for (let i = 0; i < count; i++) for (let k = 0; k < size; k++) {
+      // Absolute targets inherit the new layer's rest position and normal.
+      const delta = !source.morphTargetsRelative && base && dst && k < dst.itemSize;
+      let value = delta ? dst.getComponent(i, k) : 0;
+      for (let j = 3*i; j < 3*i+3; j++) {
+        value += weights[j] * (attr.getComponent(ids[j], k) - (delta ? base.getComponent(ids[j], k) : 0));
+      }
+      values[i*size+k] = value;
+    }
+    const mapped = new THREE.BufferAttribute(values, size);
+    mapped.name = attr.name;
+    return mapped;
+  };
+  if (source.attributes.color) target.setAttribute('color', interpolate(source.attributes.color));
   target.morphTargetsRelative = source.morphTargetsRelative;
   for (const [key, list] of Object.entries(source.morphAttributes)) {
-    const base = source.attributes[key], dst = target.attributes[key];
-    target.morphAttributes[key] = list.map(attr => {
-      const size = attr.itemSize, values = new Float32Array(count * size);
-      for (let i = 0; i < count; i++) for (let k = 0; k < size; k++) {
-        // Absolute targets inherit the new layer's rest position and normal.
-        const delta = !source.morphTargetsRelative && base && dst && k < dst.itemSize;
-        let value = delta ? dst.getComponent(i, k) : 0;
-        for (let j = 3*i; j < 3*i+3; j++) {
-          value += weights[j] * (attr.getComponent(ids[j], k) - (delta ? base.getComponent(ids[j], k) : 0));
-        }
-        values[i*size+k] = value;
-      }
-      const mapped = new THREE.BufferAttribute(values, size);
-      mapped.name = attr.name;
-      return mapped;
-    });
+    target.morphAttributes[key] = list.map(attr => interpolate(attr, source.attributes[key], target.attributes[key]));
   }
   return target;
 }
@@ -1426,8 +1427,8 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
 
   const uvAttr = geometry.attributes.uv;
   const outPos = [], outUv = [], outIdx = [];
-  const deform = geometry.attributes.skinIndex || geometry.attributes.skinWeight || Object.keys(geometry.morphAttributes).length;
-  const sources = deform && !region ? Array.from({length: 2*n}, (_, i) => i % n) : null;
+  const carry = geometry.attributes.color || geometry.attributes.skinIndex || geometry.attributes.skinWeight || Object.keys(geometry.morphAttributes).length;
+  const sources = carry && !region ? Array.from({length: 2*n}, (_, i) => i % n) : null;
   const pushVertex = (x, y, z, u, v) => {
     const idxOut = outPos.length / 3;
     outPos.push(x, y, z);
@@ -1478,7 +1479,7 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   res = applyCreasedNormals(res, creaseAngle);
   const origin = res.attributes._source;
   if (sources) res.deleteAttribute('_source');
-  if (!region) return deform ? transferDeformation(geometry, res, origin) : res;
+  if (!region) return carry ? transferSurfaceData(geometry, res, origin) : res;
 
   // Cut AFTER offsetting the complete surface. Adjacent layers then use the very same
   // points and normals along their shared skin, even when their outlines differ.
@@ -1493,7 +1494,7 @@ export function solidifyGeometry(geometry, thickness = 0.01, options = {}) {
   ev.simplifyTolerance = 0;
   const layer = ev.intersect(new THREE.Mesh(res), new THREE.Mesh(mask)).geometry;
   if (!layer.index.count) throw new Error('solidifyGeometry: region misses the layer. Extend it through the surface in local coordinates.');
-  return deform ? transferDeformation(geometry, layer) : layer;
+  return carry ? transferSurfaceData(geometry, layer) : layer;
 }
 
 export function projectBoxUV(geometry, options = {}) {
@@ -1949,53 +1950,99 @@ export function tileNoise(u, v, period = 8, options = {}) {
   return sum / total;
 }
 
-const SURFACE_FIELDS = ['color', 'roughness', 'metalness', 'height'];
+// Colors follow THREE.Color conventions. The returned color is always ready for
+// a linear vertex attribute or a surfaceMaps sample, even with sRGB interpolation.
+export function colorRamp(stops, {space = THREE.LinearSRGBColorSpace} = {}) {
+  if (!Array.isArray(stops) || stops.length < 2) throw new Error('colorRamp: expected at least two [position, color] stops');
+  const srgb = space === THREE.SRGBColorSpace;
+  if (!srgb && space !== THREE.LinearSRGBColorSpace) throw new Error('colorRamp: expected LinearSRGBColorSpace or SRGBColorSpace');
+  const points = stops.map((stop, i) => {
+    if (!Array.isArray(stop) || !Number.isFinite(stop[0]) || (i && stop[0] <= stops[i-1][0])) {
+      throw new Error('colorRamp: positions must be finite and strictly increasing');
+    }
+    const value = stop[1];
+    if (!(value?.isColor || typeof value === 'string' || Number.isFinite(value))) throw new Error('colorRamp: missing or invalid color');
+    const color = new THREE.Color(value);
+    return [stop[0], srgb ? color.convertLinearToSRGB() : color];
+  });
+  return (t, target = new THREE.Color()) => {
+    if (!Number.isFinite(t)) throw new Error('colorRamp: expected a finite position');
+    let i = 1;
+    while (i < points.length - 1 && t > points[i][0]) i++;
+    const [a, left] = points[i-1], [b, right] = points[i];
+    target.lerpColors(left, right, THREE.MathUtils.clamp((t - a) / (b - a), 0, 1));
+    return srgb ? target.convertSRGBToLinear() : target;
+  };
+}
+
+const SURFACE_FIELDS = ['color', 'alpha', 'emissive', 'roughness', 'metalness', 'height'];
 
 // MeshStandardMaterial parameters made from one function of (u, v): spread them into the material.
-// sample returns any of color (a 0..1 tone that material.color tints, or a colour as three.js takes it: THREE.Color, 0xrrggbb, '#rrggbb'), roughness, metalness, height (in model units).
+// color and emissive accept tones (0..1) or THREE.Color inputs. Alpha is linear coverage.
 // tile is the size of one repeat in model units: give projectBoxUV(geometry, {scale: tile}) the same number.
 // The normal map follows glTF's convention, which is what the GLB's readers expect.
 export function surfaceMaps(sample, options = {}) {
-  const {size = 512, tile = 1, name = 'surface'} = options;
+  const {size = 512, tile = 1, name = 'surface', wrapS = THREE.RepeatWrapping, wrapT = THREE.RepeatWrapping} = options;
   const [w, h] = Array.isArray(size) ? size : [size, size], [tx, ty] = Array.isArray(tile) ? tile : [tile, tile];
   if (![w, h].every(n => Number.isSafeInteger(n) && n > 0)) throw new Error('surfaceMaps: size must contain positive integer dimensions.');
   const first = sample(0.5 / w, 0.5 / h) || {}, stray = Object.keys(first).filter(k => !SURFACE_FIELDS.includes(k));
   if (first.height !== undefined && ![tx, ty].every(n => Number.isFinite(n) && n > 0)) throw new Error('surfaceMaps: tile dimensions must be finite and positive.');
   if (stray.length || !Object.keys(first).length) throw new Error(`surfaceMaps: the sample returns ${stray.length ? `'${stray.join("', '")}'` : 'nothing'}; its fields are ${SURFACE_FIELDS.join(', ')}`);
   const has = k => first[k] !== undefined, absent = SURFACE_FIELDS.filter(k => !has(k)), tint = new THREE.Color();
-  const color = has('color') && new Uint8Array(w * h * 4), orm = (has('roughness') || has('metalness')) && new Uint8Array(w * h * 4), height = has('height') && new Float32Array(w * h);
+  const color = (has('color') || has('alpha')) && new Uint8Array(w * h * 4);
+  const emissive = has('emissive') && new Uint8Array(w * h * 4);
+  const orm = (has('roughness') || has('metalness')) && new Uint8Array(w * h * 4), height = has('height') && new Float32Array(w * h);
+  let transparent = false;
   const finite = (value, field, x, y) => {
     if (!Number.isFinite(value)) throw new Error(`surfaceMaps: ${field} is ${value} at u=${(x + 0.5) / w}, v=${(y + 0.5) / h}`);
     return value;
   };
   const byte = (value, field, x, y) => Math.round(Math.min(1, Math.max(0, finite(value, field, x, y))) * 255);
+  const writeColor = (data, i, c, field, x, y, alpha = 255) => {
+    // A tone is 0..1. An integer above 1 can only be a hex color.
+    if (c?.isColor || typeof c === 'string' || (Number.isInteger(c) && c > 1)) {
+      const hex = tint.set(c).getHex(THREE.SRGBColorSpace);
+      data.set([hex >> 16, (hex >> 8) & 255, hex & 255, alpha], i * 4);
+    } else {
+      const g = byte(c, field, x, y);
+      data.set([g, g, g, alpha], i * 4);
+    }
+  };
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const i = y * w + x, s = i === 0 ? first : sample((x + 0.5) / w, (y + 0.5) / h);
     for (const k of absent) if (s[k] !== undefined) throw new Error(`surfaceMaps: '${k}' is returned for some texels only; return it for every texel`);
     if (color) {
-      const c = s.color;
-      // a tone is 0..1; an integer above 1 can only be a hex colour
-      if (c?.isColor || typeof c === 'string' || (Number.isInteger(c) && c > 1)) { const hex = tint.set(c).getHex(THREE.SRGBColorSpace); color.set([hex >> 16, (hex >> 8) & 255, hex & 255, 255], i * 4); }
-      else { const g = byte(s.color, 'color', x, y); color.set([g, g, g, 255], i * 4); }
+      const alpha = has('alpha') ? byte(s.alpha, 'alpha', x, y) : 255;
+      if (alpha < 255) transparent = true;
+      writeColor(color, i, has('color') ? s.color : 1, 'color', x, y, alpha);
     }
+    if (emissive) writeColor(emissive, i, s.emissive, 'emissive', x, y);
     // a channel the sample does not give stays 1, so the material's own roughness or metalness still applies
     if (orm) orm.set([255, has('roughness') ? byte(s.roughness, 'roughness', x, y) : 255, has('metalness') ? byte(s.metalness, 'metalness', x, y) : 255, 255], i * 4);
     if (height) height[i] = finite(s.height, 'height', x, y);
   }
   const texture = (data, suffix, colorSpace) => {
     const t = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
-    Object.assign(t, {name: `${name}_${suffix}`, colorSpace, wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping, magFilter: THREE.LinearFilter, minFilter: THREE.LinearMipmapLinearFilter, generateMipmaps: true, anisotropy: 8, needsUpdate: true});
+    Object.assign(t, {name: `${name}_${suffix}`, colorSpace, wrapS, wrapT, magFilter: THREE.LinearFilter, minFilter: THREE.LinearMipmapLinearFilter, generateMipmaps: true, anisotropy: 8, needsUpdate: true});
     return t;
   };
   const out = {};
   if (color) out.map = texture(color, 'color', THREE.SRGBColorSpace);
+  if (transparent) out.transparent = true;
+  if (emissive) {
+    out.emissiveMap = texture(emissive, 'emissive', THREE.SRGBColorSpace);
+    out.emissive = 0xffffff;
+  }
   if (orm) {
     out.roughnessMap = out.metalnessMap = texture(orm, 'orm', THREE.NoColorSpace);
     if (has('roughness')) out.roughness = 1;
     if (has('metalness')) out.metalness = 1;
   }
   if (height) {
-    const normal = new Uint8Array(w * h * 4), at = (x, y) => height[((y + h) % h) * w + ((x + w) % w)];
+    const normal = new Uint8Array(w * h * 4);
+    // Mirroring repeats the edge texel for the one-pixel stencil, just like clamping.
+    const edge = (i, n, wrap) => wrap === THREE.RepeatWrapping ? (i + n) % n : THREE.MathUtils.clamp(i, 0, n - 1);
+    const at = (x, y) => height[edge(y, h, wrapT) * w + edge(x, w, wrapS)];
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const sx = (at(x + 1, y) - at(x - 1, y)) / ((2 * tx) / w), sy = (at(x, y + 1) - at(x, y - 1)) / ((2 * ty) / h), k = 127.5 / Math.hypot(sx, sy, 1);
       normal.set([Math.round(127.5 - sx * k), Math.round(127.5 + sy * k), Math.round(127.5 + k), 255], (y * w + x) * 4);

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements} from 'three-kit/extras';
+import {ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, colorRamp, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements} from 'three-kit/extras';
 
 // closed = every edge (by welded position) is shared by exactly two triangles
 const closed = g => {
@@ -17,8 +17,58 @@ const closed = g => {
 };
 const box = (w, h, d, x = 0) => { const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshStandardMaterial()); m.position.x = x; m.updateMatrixWorld(true); return m; };
 
-test('all twelve names are exported', () => {
-  for (const f of [ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements]) assert.equal(typeof f, 'function');
+test('colorRamp samples uneven stops, clamps endpoints and returns working-space colors', () => {
+  const end = new THREE.Color('white'), target = new THREE.Color();
+  const ramp = colorRamp([[-1, 0], [1, end], [2, '#ff0000']]);
+  end.set(0);
+  assert.equal(ramp(-3).getHex(), 0);
+  assert.equal(ramp(0, target), target);
+  assert.equal(target.r, 0.5);
+  assert.equal(ramp(1.5).g, 0.5);
+  assert.equal(ramp(9).getHex(), 0xff0000);
+  const perceptual = colorRamp([[0, 0], [1, 0xffffff]], {space: THREE.SRGBColorSpace});
+  assert.ok(Math.abs(perceptual(0.5).r - 0.21404) < 0.0001);
+  assert.throws(() => ramp(NaN), /finite/);
+  assert.throws(() => colorRamp([[0, 0], [0, 1]]), /increasing/);
+  assert.throws(() => colorRamp([[0, 0]]), /two/);
+});
+
+test('surfaceMaps packs coverage with color and keeps glow and normal data separate', () => {
+  const maps = surfaceMaps((u, v) => ({color: '#c81024', alpha: u, emissive: 0x402010, height: v}),
+    {size: 2, wrapT: THREE.ClampToEdgeWrapping});
+  const mat = new THREE.MeshPhysicalMaterial(maps);
+  assert.equal(mat.transparent, true);
+  assert.deepEqual([...mat.map.image.data.slice(0, 8)], [200, 16, 36, 64, 200, 16, 36, 191]);
+  assert.deepEqual([...mat.emissiveMap.image.data.slice(0, 4)], [64, 32, 16, 255]);
+  assert.equal(mat.emissive.getHex(), 0xffffff);
+  assert.equal(mat.emissiveMap.colorSpace, THREE.SRGBColorSpace);
+  assert.equal(mat.map.colorSpace, THREE.SRGBColorSpace);
+  assert.equal(mat.normalMap.colorSpace, THREE.NoColorSpace);
+  assert.equal(mat.normalMap.wrapS, THREE.RepeatWrapping);
+  assert.equal(mat.normalMap.wrapT, THREE.ClampToEdgeWrapping);
+  assert.ok(mat.normalMap.image.data[1] > 128);
+  assert.deepEqual([...surfaceMaps(() => ({alpha: 0.5}), {size: 1}).map.image.data], [255, 255, 255, 128]);
+  assert.equal(surfaceMaps(() => ({alpha: 1}), {size: 1}).transparent, undefined);
+  assert.throws(() => surfaceMaps(u => ({alpha: u < 0.5 ? 1 : undefined}), {size: 2}), /alpha/);
+});
+
+test('solidifyGeometry preserves normalized RGBA paint across rims and clipped walls', () => {
+  const sheet = new THREE.PlaneGeometry();
+  sheet.setAttribute('color', new THREE.Uint8BufferAttribute([0,0,255,255, 255,0,255,0, 0,0,255,255, 255,0,255,0], 4, true));
+  for (const region of [undefined, new THREE.BoxGeometry(0.55, 0.7, 1)]) {
+    const {position, color} = solidifyGeometry(sheet, 0.03, {region}).attributes;
+    assert.equal(color.count, position.count);
+    assert.equal(color.itemSize, 4);
+    for (let i = 0; i < color.count; i++) {
+      assert.ok(Math.abs(color.getX(i) - (position.getX(i) + 0.5)) < 1e-5);
+      assert.ok(Math.abs(color.getW(i) - (0.5 - position.getX(i))) < 1e-5);
+      assert.ok(Math.abs(color.getZ(i) - 1) < 1e-5);
+    }
+  }
+});
+
+test('all thirteen names are exported', () => {
+  for (const f of [ManifoldEvaluator, SolidSweepGeometry, solidifyGeometry, projectBoxUV, symmetrizeMesh, mirrorSubtree, bevelMesh, colorRamp, surfaceMaps, tileNoise, mergeByMaterial, checkPoseFit, surfacePlacements]) assert.equal(typeof f, 'function');
 });
 test('ManifoldEvaluator subtract is watertight', () => {
   const r = new ManifoldEvaluator().subtract(box(1, 1, 1), box(0.4, 2, 0.4));
